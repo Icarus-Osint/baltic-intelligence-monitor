@@ -10,6 +10,7 @@
 !automation/run_gemini_research.py
 !automation/run_mistral_research.py
 !automation/test_mistral_connection.py
+!automation/collect_osint_sources.py
 !automation/setup.bat
 !automation/run_now.bat
 !automation/install_weekly_task.ps1

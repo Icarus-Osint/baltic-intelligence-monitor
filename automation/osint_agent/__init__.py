@@ -1,9 +1,4 @@
-"""Shared Phase 1 infrastructure for the Baltic OSINT Research Agent.
-
-Provides centralized secret-redacting logging, configuration loading, URL
-comparison utilities, per-provider HTTP policies, and an LLM-independent
-GDELT DOC 2.0 collector with diagnostics and coverage-gap tracking.
-"""
+"""Shared infrastructure for the Baltic OSINT Research Agent (Phases 1–2)."""
 
 from .config import (
     DEFAULT_GDELT_SEARCHES,
@@ -12,6 +7,20 @@ from .config import (
     compute_date_window,
     load_env_secret,
     load_settings,
+)
+from .config_loader import (
+    ConfigValidationError,
+    GuardrailsConfig,
+    PricingConfig,
+    load_guardrails_config,
+    load_pricing_config,
+    load_queries_config,
+    validate_all_configs,
+)
+from .deduplicator import (
+    DeduplicationResult,
+    DuplicateRecord,
+    deduplicate_candidates,
 )
 from .gdelt_collector import (
     GdeltCollectionResult,
@@ -38,6 +47,11 @@ from .logging_utils import (
     log_exception_redacted,
     redact_text,
 )
+from .models import (
+    ALLOWED_INSPECTION_STATES,
+    CandidateRecord,
+    mark_not_inspected_beyond_limit,
+)
 from .url_utils import (
     TRACKING_QUERY_PARAMS,
     TRACKING_QUERY_PREFIXES,
@@ -46,13 +60,20 @@ from .url_utils import (
 )
 
 __all__ = [
+    "ALLOWED_INSPECTION_STATES",
+    "CandidateRecord",
+    "ConfigValidationError",
     "DEFAULT_GDELT_SEARCHES",
+    "DeduplicationResult",
+    "DuplicateRecord",
     "GdeltCollectionResult",
     "GdeltQueryDiagnostic",
     "GdeltQueryResult",
+    "GuardrailsConfig",
     "HttpClient",
     "HttpFetchResult",
     "HttpPolicy",
+    "PricingConfig",
     "ProjectSettings",
     "SecretRedactingFilter",
     "TRACKING_QUERY_PARAMS",
@@ -66,13 +87,19 @@ __all__ = [
     "collect_gdelt_query",
     "compute_date_window",
     "configure_logging",
+    "deduplicate_candidates",
     "inspect_page_metadata",
     "load_env_secret",
+    "load_guardrails_config",
+    "load_pricing_config",
+    "load_queries_config",
     "load_settings",
     "log_exception_redacted",
+    "mark_not_inspected_beyond_limit",
     "normalize_url",
     "normalize_url_for_comparison",
     "parse_retry_after_seconds",
     "redact_text",
+    "validate_all_configs",
     "walk_jsonld",
 ]

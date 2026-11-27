@@ -33,7 +33,8 @@ if str(AUTOMATION_DIR) not in sys.path:
     sys.path.insert(0, str(AUTOMATION_DIR))
 
 from osint_agent import (  # noqa: E402
-    DEFAULT_GDELT_SEARCHES,
+    CandidateRecord,
+    ConfigValidationError,
     HttpClient,
     ProjectSettings,
     allocate_output_path,
@@ -47,7 +48,13 @@ from osint_agent import (  # noqa: E402
     load_settings,
     normalize_url_for_comparison,
     redact_text,
+    validate_all_configs,
     walk_jsonld,
+)
+from osint_agent.pipeline import (  # noqa: E402
+    build_checkpoint_payload,
+    enrich_candidates,
+    write_json_atomic,
 )
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -59,13 +66,16 @@ MISTRAL_INBOX_DIR = _BASE_SETTINGS.mistral_inbox_dir
 PROMPT_FILE = _BASE_SETTINGS.prompt_file
 LOG_DIR = _BASE_SETTINGS.log_dir
 ENV_FILE = _BASE_SETTINGS.env_file
+CONFIG_DIR = _BASE_SETTINGS.config_dir
+
+_QUERIES_CFG, _GUARDRAILS_CFG, _PRICING_CFG = validate_all_configs(CONFIG_DIR)
 
 TZ = _BASE_SETTINGS.tz
 MISTRAL_ENDPOINT = _BASE_SETTINGS.mistral_endpoint
 MODEL_DEFAULT = _BASE_SETTINGS.mistral_model_default
 BATCH_SIZE_DEFAULT = _BASE_SETTINGS.mistral_batch_size_default
 MAX_TOKENS_DEFAULT = _BASE_SETTINGS.mistral_max_tokens_default
-MAX_TOTAL_COST_DEFAULT = _BASE_SETTINGS.mistral_max_total_cost_default
+MAX_TOTAL_COST_DEFAULT = _PRICING_CFG.default_max_total_cost_usd
 GDELT_URL = _BASE_SETTINGS.gdelt_url
 USER_AGENT = _BASE_SETTINGS.user_agent
 
@@ -74,130 +84,25 @@ MAX_UNIQUE_CANDIDATES = _BASE_SETTINGS.max_unique_candidates
 MAX_PAGES_TO_INSPECT = _BASE_SETTINGS.max_pages_to_inspect
 PAGE_TEXT_LIMIT = _BASE_SETTINGS.page_text_limit
 
-FACTUAL_CLAIM_VERIFICATION_DEFAULT = "Pending Antigravity primary inspection"
+FACTUAL_CLAIM_VERIFICATION_DEFAULT = _GUARDRAILS_CFG.factual_claim_verification_default
+MODEL_PRICING_PER_M: dict[str, tuple[float, float]] = dict(_PRICING_CFG.model_pricing_per_m)
 
-# Published list pricing (USD per 1M tokens) for transparent cost estimation.
-MODEL_PRICING_PER_M: dict[str, tuple[float, float]] = {
-    "ministral-3b-latest": (0.10, 0.10),
-    "ministral-8b-latest": (0.15, 0.15),
-    "ministral-14b-latest": (0.20, 0.20),
-    "mistral-small-latest": (0.15, 0.60),
-}
+ALLOWED_SOURCE_TYPES = set(_GUARDRAILS_CFG.allowed_source_types)
+ALLOWED_PAGE_ACCESS_STATUSES = set(_GUARDRAILS_CFG.allowed_page_access_statuses)
+ALLOWED_RELEVANCE_TIERS = set(_GUARDRAILS_CFG.allowed_relevance_tiers)
+RELEVANCE_TIER_LABELS_TR = dict(_GUARDRAILS_CFG.relevance_tier_labels_tr)
+REQUIRED_SUBSTANTIVE_FIELDS = _GUARDRAILS_CFG.required_substantive_fields
+REQUIRED_SUBSTANTIVE_FIELDS_LEGACY = _GUARDRAILS_CFG.required_substantive_fields_legacy
+REQUIRED_TOP_FIELDS = _GUARDRAILS_CFG.required_top_fields
+KNOWN_NON_OFFICIAL_DOMAINS = set(_GUARDRAILS_CFG.known_non_official_domains)
 
-ALLOWED_SOURCE_TYPES = {
-    "News Article",
-    "Opinion/Commentary",
-    "Government/Official Document",
-    "Academic Publication",
-    "Think Tank Report",
-}
+OFFICIAL_INSTITUTION_DOMAIN_RE = _GUARDRAILS_CFG.official_institution_domain_re
+ESTONIA_LATVIA_EVIDENCE_RE = _GUARDRAILS_CFG.estonia_latvia_evidence_re
+DERUSSIFICATION_POLICY_EVIDENCE_RE = _GUARDRAILS_CFG.derussification_policy_evidence_re
+COMPARATIVE_CONTEXT_EVIDENCE_RE = _GUARDRAILS_CFG.comparative_context_evidence_re
+INACCESSIBLE_CLAIM_RE = _GUARDRAILS_CFG.inaccessible_claim_re
 
-ALLOWED_PAGE_ACCESS_STATUSES = {
-    "Partially verified",
-    "Not verified",
-}
-
-ALLOWED_RELEVANCE_TIERS = {
-    "Direct",
-    "Indirect",
-    "Background",
-    "Irrelevant",
-}
-
-RELEVANCE_TIER_LABELS_TR = {
-    "Direct": "Doğrudan",
-    "Indirect": "Dolaylı",
-    "Background": "Arka plan",
-    "Irrelevant": "İlgisiz",
-}
-
-REQUIRED_SUBSTANTIVE_FIELDS = (
-    "candidate_id",
-    "source_type",
-    "content_summary",
-    "thesis_relevance",
-    "reliability_notes",
-)
-
-REQUIRED_SUBSTANTIVE_FIELDS_LEGACY = (
-    "original_url",
-    "source_type",
-    "content_summary",
-    "thesis_relevance",
-    "reliability_notes",
-)
-
-REQUIRED_TOP_FIELDS = (
-    "executive_summary",
-    "records",
-    "research_questions",
-    "official_document_gap_note",
-    "verification_priorities",
-)
-
-KNOWN_NON_OFFICIAL_DOMAINS = {
-    "taz.de",
-    "juancole.com",
-    "444.hu",
-    "kurierwilenski.lt",
-    "news.day.az",
-    "yle.fi",
-    "vesti.ru",
-    "glavcom.ua",
-    "statuspress.com.ua",
-    "delfi.ee",
-    "delfi.lv",
-    "delfi.lt",
-    "lrt.lt",
-    "lsm.lv",
-    "err.ee",
-    "tvnet.lv",
-    "postimees.ee",
-}
-
-OFFICIAL_INSTITUTION_DOMAIN_RE = re.compile(
-    r"(\.gov(\.|$)|\.mil(\.|$)|europa\.eu$|nato\.int$|osce\.org$|coe\.int$|un\.org$|"
-    r"riigikogu\.ee$|riigiteataja\.ee$|eesti\.ee$|valitsus\.ee$|vm\.ee$|kul\.ee$|hm\.ee$|"
-    r"saeima\.lv$|likumi\.lv$|president\.(ee|lv|lt)$|lrs\.lt$|parliament\.|"
-    r"bundestag\.de$|congress\.gov$)",
-    re.IGNORECASE,
-)
-
-ESTONIA_LATVIA_EVIDENCE_RE = re.compile(
-    r"(estoni\w*|eesti\w*|tallinn\w*|narva\w*|ida-?viru\w*|riigikogu|estonya\w*|estland\w*|эстон\w*|таллин\w*|"
-    r"latvi\w*|latvij\w*|riga\w*|riika\w*|daugavpils\w*|saeima|letonya\w*|lettland\w*|łotw\w*|латв\w*|рига\w*)",
-    re.IGNORECASE,
-)
-
-DERUSSIFICATION_POLICY_EVIDENCE_RE = re.compile(
-    r"(de-?russif\w*|entrussifizier\w*|russif\w*|de-?rusifikasyon|ruslaştırma|"
-    r"russian[- ]?speak\w*|russophon\w*|russian minorit\w*|rusça konuş\w*|rus azınl\w*|"
-    r"krievvalod\w*|venekeel\w*|vene keel\w*|русскоязыч\w*|дерусификац\w*|русификац\w*|"
-    r"language (law|policy|reform|transition)|state language|official language|bilingual education|"
-    r"russian[- ]?language school\w*|valsts valod\w*|riigikeel\w*|eestikeel\w*|latviešu valod\w*|"
-    r"dil politik\w*|resm[iî] dil|eğitim reform\w*|okul dil\w*|"
-    r"citizenship|non-citizen\w*|nepilsoņ\w*|stateless|residence permit\w*|vatandaşlık|vatansız|ikamet izn\w*|"
-    r"russian media|broadcast ban|tv channel ban|media regulat\w*|yayın yasağ\w*|"
-    r"soviet monument\w*|bronze soldier|pushkin|puschkin|denkm[aä]l\w*|памятник\w*|sovyet anıt\w*|heykel\w*|"
-    r"orthodox church|moscow patriarchate|kilise yasa\w*|patrikhane|"
-    r"domestic polit\w*|internal crisis response|iç siyaset\w*)",
-    re.IGNORECASE,
-)
-
-COMPARATIVE_CONTEXT_EVIDENCE_RE = re.compile(
-    r"(lithuan\w*|lietuv\w*|litvany\w*|litau\w*|lituani\w*|litw\w*|vilni\w*|wiln\w*|литв\w*|kaliningrad\w*|"
-    r"baltic\w*|baltık\w*|bałty\w*|baltijos|de-?russif\w*|minorit\w*|azınl\w*|mniejszoś\w*)",
-    re.IGNORECASE,
-)
-
-INACCESSIBLE_CLAIM_RE = re.compile(
-    r"(sayfa içeriğine.*erişil|içeriğe.*erişil|otomatik erişilemedi|yalnızca gdelt başlığ|"
-    r"sadece başlık mevcut|sayfa metni yok|sayfa açılmadı|content not inspected|"
-    r"could not be accessed|inaccessible|headline[- ]only)",
-    re.IGNORECASE,
-)
-
-SEARCHES = list(DEFAULT_GDELT_SEARCHES)
+SEARCHES = list(_QUERIES_CFG)
 
 
 def _runtime_settings() -> ProjectSettings:
@@ -206,6 +111,7 @@ def _runtime_settings() -> ProjectSettings:
         base,
         root_dir=ROOT,
         automation_dir=AUTOMATION_DIR,
+        config_dir=CONFIG_DIR,
         env_file=ENV_FILE,
         prompt_file=PROMPT_FILE,
         log_dir=LOG_DIR,
@@ -1443,14 +1349,23 @@ def run_mistral_completion(
         return res.status_code, {}, f"Invalid JSON response: {exc}"
 
 
-def load_candidates_from_json(json_path: Path) -> tuple[str, str, str, list[dict[str, Any]], int]:
+def load_candidates_with_metadata(
+    json_path: Path,
+) -> tuple[str, str, str, list[dict[str, Any]], int, bool | None]:
     raw_payload = json.loads(json_path.read_text(encoding="utf-8"))
     run_date = str(raw_payload.get("run_date") or datetime.now(TZ).date().isoformat())
     window = raw_payload.get("research_window") or {}
     start_date = str(window.get("start") or run_date)
     end_date = str(window.get("end") or run_date)
-    candidates = list(raw_payload.get("candidates") or [])
+    candidates = [CandidateRecord.from_dict(item).to_dict() for item in (raw_payload.get("candidates") or [])]
     total_pool_count = int(raw_payload.get("total_pool_count") or len(candidates))
+    raw_sample_flag = raw_payload.get("sample_mode")
+    explicit_sample_mode = raw_sample_flag if isinstance(raw_sample_flag, bool) else None
+    return run_date, start_date, end_date, candidates, total_pool_count, explicit_sample_mode
+
+
+def load_candidates_from_json(json_path: Path) -> tuple[str, str, str, list[dict[str, Any]], int]:
+    run_date, start_date, end_date, candidates, total_pool_count, _ = load_candidates_with_metadata(json_path)
     return run_date, start_date, end_date, candidates, total_pool_count
 
 
@@ -2270,20 +2185,28 @@ def main() -> int:
     mode_tag = "replay" if args.replay_json else ("dryrun" if args.dry_run else "run")
     setup_logging(mode_tag=mode_tag)
 
+    try:
+        active_searches, _g_cfg, _p_cfg = validate_all_configs(cfg.config_dir)
+    except ConfigValidationError as exc:
+        logging.error("Yapilandirma dogrulama hatasi: %s", exc)
+        return 2
+
     model = args.model.strip() or MODEL_DEFAULT
     model_slug = slugify_model(model)
     max_total_cost = float(args.max_total_cost)
     if args.max_est_cost is not None:
         max_total_cost = min(max_total_cost, float(args.max_est_cost))
 
+    explicit_sample_mode: bool | None = None
     if args.live_gdelt:
         if args.dry_run or args.replay_json:
             logging.error("--dry-run ve --replay-json yerel --input-json ile calisir; --live-gdelt ile kullanilamaz.")
             return 2
         start_utc, end_utc, start_date, end_date = date_window()
         run_date = end_date
+        searches_to_run = SEARCHES if len(SEARCHES) != len(active_searches) or tuple(SEARCHES) != active_searches else list(active_searches)
         collection = collect_gdelt_categories(
-            SEARCHES,
+            searches_to_run,
             start_utc,
             end_utc,
             settings=cfg,
@@ -2292,21 +2215,43 @@ def main() -> int:
         )
         for diag in collection.diagnostics:
             logging.info("%s sorgusu: %d aday (%s)", diag.category, diag.returned_count, diag.status)
-        all_candidates = collection.candidates
-        inspected: list[dict[str, Any]] = []
-        for idx, item in enumerate(all_candidates[:MAX_PAGES_TO_INSPECT], start=1):
-            inspected.append(inspect_page(item))
-            if idx % 10 == 0:
-                logging.info("Sayfa kontrolu: %d/%d", idx, min(MAX_PAGES_TO_INSPECT, len(all_candidates)))
-            time.sleep(0.2)
-        inspected.extend(all_candidates[MAX_PAGES_TO_INSPECT:])
-        input_label = "live GDELT DOC 2.0 API"
+        if not collection.candidates:
+            if collection.all_queries_failed:
+                logging.error("Tum GDELT sorgulari basarisiz oldu (%d kapsam boslugu).", len(collection.coverage_gaps))
+            else:
+                logging.error("Islenecek aday bulunamadi.")
+            return 3
+        inspected = enrich_candidates(
+            collection.candidates,
+            settings=cfg,
+            max_pages=MAX_PAGES_TO_INSPECT,
+            inspect_fn=inspect_page,
+            sleep_fn=lambda secs: time.sleep(secs),
+        )
+        checkpoint_payload = build_checkpoint_payload(
+            candidates=inspected,
+            collection=collection,
+            run_date=run_date,
+            start_date=start_date,
+            end_date=end_date,
+            settings=cfg,
+            sample_mode=False,
+        )
+        checkpoint_file = output_path("gdelt_candidates", run_date, "json")
+        try:
+            write_json_atomic(checkpoint_file, checkpoint_payload)
+        except Exception as exc:
+            logging.error("Ham aday checkpoint dosyasi yazilamadi; Mistral cagrilmadi: %s", redact(str(exc)))
+            return 4
+        logging.info("Ham aday checkpoint kaydedildi: %s", checkpoint_file)
+        input_label = str(checkpoint_file)
         total_pool_count = len(inspected)
+        explicit_sample_mode = False
     elif args.input_json:
         if not args.input_json.exists():
             logging.error("Girdi JSON dosyasi bulunamadi: %s", args.input_json)
             return 2
-        run_date, start_date, end_date, inspected, total_pool_count = load_candidates_from_json(args.input_json)
+        run_date, start_date, end_date, inspected, total_pool_count, explicit_sample_mode = load_candidates_with_metadata(args.input_json)
         input_label = str(args.input_json)
     else:
         logging.error("--input-json veya --live-gdelt seceneklerinden biri belirtilmelidir.")
@@ -2317,7 +2262,14 @@ def main() -> int:
         return 3
 
     inspected = assign_candidate_ids(inspected)
-    is_sample = (args.sample_size > 0 and args.sample_size < len(inspected)) or ("sample" in str(args.input_json or "").lower())
+    if args.sample_size > 0 and args.sample_size < len(inspected):
+        is_sample = True
+    elif explicit_sample_mode is not None:
+        is_sample = bool(explicit_sample_mode)
+    elif args.input_json is not None:
+        is_sample = "sample" in args.input_json.name.lower()
+    else:
+        is_sample = False
     selected = select_stratified_sample(inspected, args.sample_size) if (args.sample_size > 0 and args.sample_size < len(inspected)) else inspected
     scope_tag = "sample" if is_sample else "full"
 

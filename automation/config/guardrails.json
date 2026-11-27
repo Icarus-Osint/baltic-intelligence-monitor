@@ -1,0 +1,75 @@
+{
+  "schema_version": "1.0",
+  "description": "Research integrity guardrails, allowed verification/relevance enums, and domain classification patterns.",
+  "factual_claim_verification_default": "Pending Antigravity primary inspection",
+  "allowed_source_types": [
+    "News Article",
+    "Opinion/Commentary",
+    "Government/Official Document",
+    "Academic Publication",
+    "Think Tank Report"
+  ],
+  "allowed_page_access_statuses": [
+    "Partially verified",
+    "Not verified"
+  ],
+  "allowed_relevance_tiers": [
+    "Direct",
+    "Indirect",
+    "Background",
+    "Irrelevant"
+  ],
+  "relevance_tier_labels_tr": {
+    "Direct": "Doğrudan",
+    "Indirect": "Dolaylı",
+    "Background": "Arka plan",
+    "Irrelevant": "İlgisiz"
+  },
+  "required_substantive_fields": [
+    "candidate_id",
+    "source_type",
+    "content_summary",
+    "thesis_relevance",
+    "reliability_notes"
+  ],
+  "required_substantive_fields_legacy": [
+    "original_url",
+    "source_type",
+    "content_summary",
+    "thesis_relevance",
+    "reliability_notes"
+  ],
+  "required_top_fields": [
+    "executive_summary",
+    "records",
+    "research_questions",
+    "official_document_gap_note",
+    "verification_priorities"
+  ],
+  "known_non_official_domains": [
+    "taz.de",
+    "juancole.com",
+    "444.hu",
+    "kurierwilenski.lt",
+    "news.day.az",
+    "yle.fi",
+    "vesti.ru",
+    "glavcom.ua",
+    "statuspress.com.ua",
+    "delfi.ee",
+    "delfi.lv",
+    "delfi.lt",
+    "lrt.lt",
+    "lsm.lv",
+    "err.ee",
+    "tvnet.lv",
+    "postimees.ee"
+  ],
+  "patterns": {
+    "official_institution_domain_re": "(\\.gov(\\.|$)|\\.mil(\\.|$)|europa\\.eu$|nato\\.int$|osce\\.org$|coe\\.int$|un\\.org$|riigikogu\\.ee$|riigiteataja\\.ee$|eesti\\.ee$|valitsus\\.ee$|vm\\.ee$|kul\\.ee$|hm\\.ee$|saeima\\.lv$|likumi\\.lv$|president\\.(ee|lv|lt)$|lrs\\.lt$|parliament\\.|bundestag\\.de$|congress\\.gov$)",
+    "estonia_latvia_evidence_re": "(estoni\\w*|eesti\\w*|tallinn\\w*|narva\\w*|ida-?viru\\w*|riigikogu|estonya\\w*|estland\\w*|эстон\\w*|таллин\\w*|latvi\\w*|latvij\\w*|riga\\w*|riika\\w*|daugavpils\\w*|saeima|letonya\\w*|lettland\\w*|łotw\\w*|латв\\w*|рига\\w*)",
+    "derussification_policy_evidence_re": "(de-?russif\\w*|entrussifizier\\w*|russif\\w*|de-?rusifikasyon|ruslaştırma|russian[- ]?speak\\w*|russophon\\w*|russian minorit\\w*|rusça konuş\\w*|rus azınl\\w*|krievvalod\\w*|venekeel\\w*|vene keel\\w*|русскоязыч\\w*|дерусификац\\w*|русификац\\w*|language (law|policy|reform|transition)|state language|official language|bilingual education|russian[- ]?language school\\w*|valsts valod\\w*|riigikeel\\w*|eestikeel\\w*|latviešu valod\\w*|dil politik\\w*|resm[iî] dil|eğitim reform\\w*|okul dil\\w*|citizenship|non-citizen\\w*|nepilsoņ\\w*|stateless|residence permit\\w*|vatandaşlık|vatansız|ikamet izn\\w*|russian media|broadcast ban|tv channel ban|media regulat\\w*|yayın yasağ\\w*|soviet monument\\w*|bronze soldier|pushkin|puschkin|denkm[aä]l\\w*|памятник\\w*|sovyet anıt\\w*|heykel\\w*|orthodox church|moscow patriarchate|kilise yasa\\w*|patrikhane|domestic polit\\w*|internal crisis response|iç siyaset\\w*)",
+    "comparative_context_evidence_re": "(lithuan\\w*|lietuv\\w*|litvany\\w*|litau\\w*|lituani\\w*|litw\\w*|vilni\\w*|wiln\\w*|литв\\w*|kaliningrad\\w*|baltic\\w*|baltık\\w*|bałty\\w*|baltijos|de-?russif\\w*|minorit\\w*|azınl\\w*|mniejszoś\\w*)",
+    "inaccessible_claim_re": "(sayfa içeriğine.*erişil|içeriğe.*erişil|otomatik erişilemedi|yalnızca gdelt başlığ|sadece başlık mevcut|sayfa metni yok|sayfa açılmadı|content not inspected|could not be accessed|inaccessible|headline[- ]only)"
+  }
+}

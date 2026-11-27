@@ -1,0 +1,34 @@
+{
+  "schema_version": "1.0",
+  "description": "GDELT DOC 2.0 discovery categories and Boolean queries (no credentials).",
+  "gdelt_searches": [
+    {
+      "category": "Estonia",
+      "query": "(Estonia OR Eesti OR Estonian) (language OR education OR citizenship OR media OR minority OR parliament OR security OR defence OR defense OR election OR Russian)"
+    },
+    {
+      "category": "Latvia",
+      "query": "(Latvia OR Latvian OR Latvija) (language OR education OR citizenship OR media OR minority OR parliament OR security OR defence OR defense OR election OR Russian)"
+    },
+    {
+      "category": "Lithuania",
+      "query": "(Lithuania OR Lithuanian OR Lietuva) (parliament OR government OR defence OR defense OR security OR energy OR sanctions OR NATO OR Russia)"
+    },
+    {
+      "category": "Russia",
+      "query": "(Russia OR Russian) (Estonia OR Latvia OR Lithuania OR Baltic) (policy OR security OR NATO OR language OR minority OR disinformation OR sanctions)"
+    },
+    {
+      "category": "Ukraine",
+      "query": "(Ukraine OR Ukrainian) (Estonia OR Latvia OR Lithuania OR Baltic OR NATO) (war OR security OR defence OR defense OR assistance OR sanctions OR energy)"
+    },
+    {
+      "category": "Regional actors",
+      "query": "(\"Baltic states\" OR \"Baltic region\") (NATO OR EU OR Belarus OR Poland OR Nordic OR Sweden OR Finland OR infrastructure OR security)"
+    },
+    {
+      "category": "De-Russification",
+      "query": "(derussification OR \"de-Russification\" OR \"Russian language\" OR Russification) (Estonia OR Latvia OR Lithuania)"
+    }
+  ]
+}

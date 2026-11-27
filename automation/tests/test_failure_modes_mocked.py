@@ -237,9 +237,8 @@ class FailureModesMockedTests(OfflineTestCase):
         self.assertEqual([g["category"] for g in saved["coverage_gaps"]], ["Estonia", "Russia"])
         self.assertIn("Latvia", saved["collector_diagnostics"]["zero_result_categories"])
 
-    @unittest.expectedFailure
-    def test_phase2_defect_candidate_schema_uniform_beyond_inspection_limit(self) -> None:
-        """Documented Phase 2 Requirement: items beyond MAX_PAGES_TO_INSPECT still lack normalized 15-field schema."""
+    def test_phase2_candidate_schema_uniform_beyond_inspection_limit(self) -> None:
+        """Resolved Phase 2 Requirement: items beyond MAX_PAGES_TO_INSPECT share complete uniform CandidateRecord schema."""
         inbox = self.tmp_dir / "gemini_inbox"
         logs = self.tmp_dir / "logs"
         fake_client = mock.Mock()
@@ -279,7 +278,13 @@ class FailureModesMockedTests(OfflineTestCase):
 
         self.assertEqual(rc, 0)
         saved = json.loads(list(inbox.glob("gdelt_candidates_*.json"))[0].read_text(encoding="utf-8"))
-        self.assertIn("page_access_status", saved["candidates"][61])
+        first_keys = set(saved["candidates"][0].keys())
+        beyond_item = saved["candidates"][61]
+        self.assertEqual(set(beyond_item.keys()), first_keys)
+        self.assertEqual(beyond_item["inspection_state"], "not_inspected")
+        self.assertEqual(beyond_item["page_access_status"], "Not inspected (beyond inspection limit)")
+        self.assertIsNone(beyond_item["http_status"])
+        self.assertEqual(saved["candidates"][0]["inspection_state"], "inspected")
 
     def test_normalize_url_preserves_meaningful_query_params(self) -> None:
         """Resolved Phase 1 Defect #4: normalize_url strips tracking params but keeps document IDs."""

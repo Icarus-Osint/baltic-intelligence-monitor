@@ -1,4 +1,4 @@
-"""Targeted Phase 1 tests for GDELT collector resilience, diagnostics, and independent API policies."""
+"""Targeted Phase 1–2 tests for GDELT resilience, exact Retry-After deferral, and API isolation."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import json
 import os
 import unittest
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from unittest import mock
 
 import requests
@@ -27,7 +29,7 @@ from tests.helpers import OfflineTestCase
 
 
 class GdeltResilienceTests(OfflineTestCase):
-    def test_configurable_interval_and_backoff_with_retry_after(self) -> None:
+    def test_configurable_interval_and_backoff_with_acceptable_retry_after(self) -> None:
         settings = load_settings(self.tmp_dir)
         self.assertAlmostEqual(settings.gdelt_request_interval_sec, 5.5)
 
@@ -35,12 +37,19 @@ class GdeltResilienceTests(OfflineTestCase):
             custom = load_settings(self.tmp_dir)
         self.assertAlmostEqual(custom.gdelt_request_interval_sec, 7.25)
 
-        # Verify Retry-After parsing and clamping
-        self.assertEqual(parse_retry_after_seconds("12", max_wait=60.0), 12.0)
-        self.assertEqual(parse_retry_after_seconds("120", max_wait=30.0), 30.0)
-        self.assertEqual(parse_retry_after_seconds("-5", max_wait=30.0), 0.0)
+        # Numeric parsing never shortens positive values; negative values normalize to 0.0
+        self.assertEqual(parse_retry_after_seconds("12"), 12.0)
+        self.assertEqual(parse_retry_after_seconds("120"), 120.0)
+        self.assertEqual(parse_retry_after_seconds("-5"), 0.0)
 
-        # Simulate 429 (Retry-After: 9), then 429 (no header -> exponential backoff 5.0 * 2^1 = 10.0), then 200 OK
+        # HTTP-date parsing computes exact delta without shortening
+        fixed_now = datetime(2026, 11, 27, 18, 0, 0, tzinfo=timezone.utc)
+        target_15s = format_datetime(fixed_now + timedelta(seconds=15), usegmt=True)
+        self.assertAlmostEqual(parse_retry_after_seconds(target_15s, now_fn=lambda: fixed_now) or 0.0, 15.0, places=1)
+        past_date = format_datetime(fixed_now - timedelta(seconds=10), usegmt=True)
+        self.assertEqual(parse_retry_after_seconds(past_date, now_fn=lambda: fixed_now), 0.0)
+
+        # Within max_retry_after_sec (60s): waits exact Retry-After: 9, then exponential backoff 10.0, then 200 OK
         r1 = mock.Mock(status_code=429, url="https://api.gdeltproject.org", headers={"Retry-After": "9"}, text="429", content=b"429")
         r2 = mock.Mock(status_code=429, url="https://api.gdeltproject.org", headers={}, text="429", content=b"429")
         payload_ok = json.dumps({"articles": [{"title": "OK item", "url": "https://err.ee/ok", "domain": "err.ee"}]})
@@ -59,6 +68,62 @@ class GdeltResilienceTests(OfflineTestCase):
         self.assertEqual(res.diagnostic.attempts, 3)
         self.assertEqual(res.diagnostic.retry_after_used, 9.0)
         self.assertEqual(sleeps, [9.0, 10.0])
+
+    def test_retry_after_exceeding_max_wait_defers_without_shortening_or_premature_retry(self) -> None:
+        """Phase 2 Fix: Never shorten server-requested Retry-After > max_retry_after_sec; stop and log gap."""
+        settings = replace(load_settings(self.tmp_dir), gdelt_max_retry_after_sec=30.0, gdelt_max_retries=2)
+        start_utc, end_utc, _, _ = compute_date_window(settings.tz)
+
+        # 1) Numeric Retry-After: 120 (> 30s)
+        sleeps: list[float] = []
+        client = HttpClient(policy=build_gdelt_http_policy(settings), sleep_fn=sleeps.append)
+        resp_long_num = mock.Mock(
+            status_code=429,
+            url="https://api.gdeltproject.org",
+            headers={"Retry-After": "120"},
+            text="Too Many Requests",
+            content=b"Too Many Requests",
+        )
+        with mock.patch.object(client._session, "request", return_value=resp_long_num) as mr:
+            collection = collect_gdelt_categories(
+                [("Estonia", "q_ee")],
+                start_utc,
+                end_utc,
+                settings=settings,
+                client=client,
+                sleep_fn=sleeps.append,
+            )
+
+        # Must stop after 1 attempt with ZERO sleeps (neither shortened 30s wait nor premature retry)
+        self.assertEqual(mr.call_count, 1)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(collection.unique_count, 0)
+        self.assertTrue(collection.all_queries_failed)
+        self.assertEqual(collection.diagnostics[0].status, "error_deferred_retry_after")
+        self.assertEqual(collection.diagnostics[0].retry_after_used, 120.0)
+        self.assertEqual(len(collection.coverage_gaps), 1)
+        self.assertEqual(collection.coverage_gaps[0]["status"], "error_deferred_retry_after")
+        self.assertEqual(collection.coverage_gaps[0]["retry_after_requested_sec"], 120.0)
+
+        # 2) HTTP-date Retry-After ~90s in the future (> 30s max) -> also deferred without shortening
+        future_http_date = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=90), usegmt=True)
+        resp_long_date = mock.Mock(
+            status_code=429,
+            url="https://api.gdeltproject.org",
+            headers={"Retry-After": future_http_date},
+            text="Too Many Requests",
+            content=b"Too Many Requests",
+        )
+        sleeps_date: list[float] = []
+        client_date = HttpClient(policy=build_gdelt_http_policy(settings), sleep_fn=sleeps_date.append)
+        with mock.patch.object(client_date._session, "request", return_value=resp_long_date) as mr2:
+            res_date = collect_gdelt_query(
+                "Latvia", start_utc, end_utc, "Latvia", settings=settings, client=client_date, sleep_fn=sleeps_date.append
+            )
+        self.assertEqual(mr2.call_count, 1)
+        self.assertEqual(sleeps_date, [])
+        self.assertEqual(res_date.status, "error_deferred_retry_after")
+        self.assertGreater(res_date.diagnostic.retry_after_used or 0.0, 75.0)
 
     def test_inter_query_interval_and_explicit_coverage_gaps(self) -> None:
         settings = load_settings(self.tmp_dir)
@@ -91,7 +156,6 @@ class GdeltResilienceTests(OfflineTestCase):
             sleep_fn=sleeps.append,
             query_fn=fake_query,
         )
-        # 4 queries -> 3 intervals of configurable 5.5s
         self.assertEqual(sleeps, [5.5, 5.5, 5.5])
         self.assertEqual(collection.unique_count, 1)
         self.assertEqual([g["category"] for g in collection.coverage_gaps], ["Estonia", "Russia"])
@@ -102,7 +166,6 @@ class GdeltResilienceTests(OfflineTestCase):
         settings = replace(load_settings(self.tmp_dir), gdelt_max_response_bytes=120, gdelt_max_retries=1, gdelt_backoff_base_sec=0.0)
         start_utc, end_utc, _, _ = compute_date_window(settings.tz)
 
-        # 1) Content-Length exceeding max_response_bytes is rejected cleanly
         client = HttpClient(policy=build_gdelt_http_policy(settings))
         big_cl = mock.Mock(status_code=200, url="https://api.gdeltproject.org", headers={"Content-Length": "999999"}, text="", content=b"")
         with mock.patch.object(client._session, "request", return_value=big_cl):
@@ -110,7 +173,6 @@ class GdeltResilienceTests(OfflineTestCase):
         self.assertFalse(res_big.ok)
         self.assertEqual(res_big.status, "error_response_too_large")
 
-        # 2) HTTP 403 is NEVER retried or bypassed (attempts == 1)
         resp_403 = mock.Mock(status_code=403, url="https://api.gdeltproject.org", headers={}, text="Forbidden WAF", content=b"Forbidden WAF")
         with mock.patch.object(client._session, "request", return_value=resp_403) as mr:
             res_403 = collect_gdelt_query("Estonia", start_utc, end_utc, "Estonia", settings=settings, client=client)

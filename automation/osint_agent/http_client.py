@@ -98,8 +98,12 @@ def build_gemini_http_options(timeout_ms: int = 120_000):
     )
 
 
-def parse_retry_after_seconds(header_value: str | None, max_wait: float = 60.0) -> float | None:
-    """Parse numeric or HTTP-date Retry-After header values, clamped to [0.0, max_wait]."""
+def parse_retry_after_seconds(
+    header_value: str | None,
+    *,
+    now_fn: Callable[[], datetime] | None = None,
+) -> float | None:
+    """Parse exact server-requested numeric or HTTP-date Retry-After wait without shortening it."""
     if not header_value:
         return None
     raw = str(header_value).strip()
@@ -107,17 +111,16 @@ def parse_retry_after_seconds(header_value: str | None, max_wait: float = 60.0) 
         return None
     try:
         secs = float(raw)
-        if secs < 0:
-            return 0.0
-        return min(secs, max_wait)
+        return max(0.0, secs)
     except ValueError:
         pass
     try:
         target = email.utils.parsedate_to_datetime(raw)
         if target.tzinfo is None:
             target = target.replace(tzinfo=timezone.utc)
-        delta = (target - datetime.now(timezone.utc)).total_seconds()
-        return min(max(0.0, delta), max_wait)
+        now = now_fn() if now_fn is not None else datetime.now(timezone.utc)
+        delta = (target - now).total_seconds()
+        return max(0.0, delta)
     except Exception:
         return None
 
@@ -227,16 +230,11 @@ class HttpClient:
             sess.mount("https://", adapter)
             self._session = sess
 
-    def _compute_backoff(self, retry_index: int, headers: dict[str, str] | None = None) -> tuple[float, float | None]:
-        if headers and self.policy.respect_retry_after:
-            ra_raw = headers.get("Retry-After") or headers.get("retry-after")
-            ra = parse_retry_after_seconds(ra_raw, max_wait=self.policy.max_retry_after_sec)
-            if ra is not None:
-                return ra, ra
+    def _compute_backoff(self, retry_index: int) -> float:
         delay = self.policy.backoff_base_sec * (2**retry_index)
         if self.policy.backoff_max_sec > 0:
             delay = min(delay, self.policy.backoff_max_sec)
-        return max(0.0, delay), None
+        return max(0.0, delay)
 
     def request(
         self,
@@ -270,9 +268,7 @@ class HttpClient:
             except requests.Timeout as exc:
                 msg = redact_text(f"{type(exc).__name__}: {exc}", self._secrets)
                 if attempt < max_attempts:
-                    wait_s, ra = self._compute_backoff(attempt - 1)
-                    if ra is not None:
-                        last_retry_after = ra
+                    wait_s = self._compute_backoff(attempt - 1)
                     if wait_s > 0:
                         self._sleep(wait_s)
                     continue
@@ -288,9 +284,7 @@ class HttpClient:
             except requests.RequestException as exc:
                 msg = redact_text(f"{type(exc).__name__}: {exc}", self._secrets)
                 if attempt < max_attempts:
-                    wait_s, ra = self._compute_backoff(attempt - 1)
-                    if ra is not None:
-                        last_retry_after = ra
+                    wait_s = self._compute_backoff(attempt - 1)
                     if wait_s > 0:
                         self._sleep(wait_s)
                     continue
@@ -308,19 +302,44 @@ class HttpClient:
             status = int(resp.status_code)
             final_url = str(getattr(resp, "url", "") or url)
 
-            if status in self.policy.retry_on_statuses and attempt < max_attempts:
-                close_fn = getattr(resp, "close", None)
-                if callable(close_fn):
-                    try:
-                        close_fn()
-                    except Exception:
-                        pass
-                wait_s, ra = self._compute_backoff(attempt - 1, resp_headers)
-                if ra is not None:
-                    last_retry_after = ra
-                if wait_s > 0:
-                    self._sleep(wait_s)
-                continue
+            if status in self.policy.retry_on_statuses:
+                ra_raw = resp_headers.get("Retry-After") or resp_headers.get("retry-after")
+                ra = parse_retry_after_seconds(ra_raw) if self.policy.respect_retry_after else None
+                if ra is not None and ra > self.policy.max_retry_after_sec:
+                    close_fn = getattr(resp, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
+                    return HttpFetchResult(
+                        ok=False,
+                        status_code=status,
+                        final_url=final_url,
+                        headers=resp_headers,
+                        error=(
+                            f"Server requested Retry-After {ra:.1f}s exceeding max acceptable wait "
+                            f"{self.policy.max_retry_after_sec:.1f}s; query deferred"
+                        ),
+                        error_type="deferred_retry_after",
+                        attempts=attempt,
+                        retry_after_used=ra,
+                    )
+                if attempt < max_attempts:
+                    close_fn = getattr(resp, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
+                    if ra is not None:
+                        wait_s = ra
+                        last_retry_after = ra
+                    else:
+                        wait_s = self._compute_backoff(attempt - 1)
+                    if wait_s > 0:
+                        self._sleep(wait_s)
+                    continue
 
             # Reject oversized responses up front when Content-Length explicitly declares so.
             cl_raw = resp_headers.get("Content-Length") or resp_headers.get("content-length")

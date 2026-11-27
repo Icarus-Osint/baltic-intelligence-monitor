@@ -71,6 +71,7 @@ def _read_int_env(name: str, default: int, minimum: int = 0) -> int:
 class ProjectSettings:
     root_dir: Path
     automation_dir: Path
+    config_dir: Path
     env_file: Path
     prompt_file: Path
     log_dir: Path
@@ -116,10 +117,13 @@ def load_settings(automation_dir: Path | None = None) -> ProjectSettings:
     tz_name = os.getenv("OSINT_TIMEZONE", "Europe/Istanbul").strip() or "Europe/Istanbul"
     prompt_override = os.getenv("OSINT_PROMPT_FILE", "").strip()
     prompt_file = Path(prompt_override) if prompt_override else (root_dir / "00_Rules" / "free_tier_source_discovery_prompt.md")
+    config_override = os.getenv("OSINT_CONFIG_DIR", "").strip()
+    config_dir = Path(config_override) if config_override else (auto_dir / "config")
 
     return ProjectSettings(
         root_dir=root_dir,
         automation_dir=auto_dir,
+        config_dir=config_dir,
         env_file=auto_dir / ".env",
         prompt_file=prompt_file,
         log_dir=auto_dir / "logs",
