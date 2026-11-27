@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -15,13 +13,14 @@ from typing import Any
 
 from ..config import ProjectSettings, allocate_output_path, compute_date_window, load_settings
 from ..config_loader import load_queries_config
+from ..export.json_exporter import write_json_atomic
 from ..gdelt_collector import (
     GdeltCollectionResult,
     GdeltQueryResult,
     collect_gdelt_categories,
     inspect_page_metadata,
 )
-from ..models import CandidateRecord, mark_not_inspected_beyond_limit
+from ..models import CandidateRecord, assign_candidate_ids, mark_not_inspected_beyond_limit
 
 
 @dataclass
@@ -35,35 +34,6 @@ class CollectionStageOutcome:
     run_date: str
 
 
-def write_json_atomic(target_path: Path, payload: dict[str, Any]) -> Path:
-    """Atomically write JSON to target_path using a sibling temp file, fsync, and os.replace."""
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, ensure_ascii=False, indent=2)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target_path.parent,
-            prefix=f".{target_path.stem}_",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(serialized)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, target_path)
-        tmp_path = None
-        return target_path
-    finally:
-        if tmp_path is not None and tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-
-
 def enrich_candidates(
     candidates: Sequence[dict[str, Any] | CandidateRecord],
     *,
@@ -72,23 +42,27 @@ def enrich_candidates(
     inspect_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, Any]]:
-    """Inspect up to max_pages candidates and normalize ALL records uniformly."""
+    """Assign stable candidate IDs upfront, inspect up to max_pages candidates, and normalize uniformly."""
     cfg = settings or load_settings()
     limit = cfg.max_pages_to_inspect if max_pages is None else max(0, int(max_pages))
     fn = inspect_fn or (lambda item: inspect_page_metadata(item, settings=cfg))
+    id_locked_candidates = assign_candidate_ids(candidates)
 
     enriched: list[dict[str, Any]] = []
-    inspect_total = min(limit, len(candidates))
-    for index, raw_cand in enumerate(candidates[:limit], start=1):
-        base_dict = CandidateRecord.from_dict(raw_cand).to_dict()
-        inspected = fn(base_dict)
-        enriched.append(CandidateRecord.from_dict(inspected).to_dict())
+    inspect_total = min(limit, len(id_locked_candidates))
+    for index, base_dict in enumerate(id_locked_candidates[:limit], start=1):
+        normalized_base = CandidateRecord.from_dict(base_dict).to_dict()
+        inspected = fn(normalized_base)
+        merged = CandidateRecord.from_dict(inspected)
+        if not merged.candidate_id and normalized_base.get("candidate_id"):
+            merged.candidate_id = str(normalized_base["candidate_id"])
+        enriched.append(merged.to_dict())
         if index % 10 == 0:
             logging.info("Sayfa kontrolü: %d/%d", index, inspect_total)
         if index < inspect_total:
             sleep_fn(0.2)
 
-    for raw_cand in candidates[limit:]:
+    for raw_cand in id_locked_candidates[limit:]:
         enriched.append(mark_not_inspected_beyond_limit(raw_cand).to_dict())
 
     return enriched
@@ -104,8 +78,9 @@ def build_checkpoint_payload(
     settings: ProjectSettings,
     sample_mode: bool = False,
 ) -> dict[str, Any]:
-    normalized_candidates = [CandidateRecord.from_dict(c).to_dict() for c in candidates]
-    return {
+    id_locked = assign_candidate_ids(candidates)
+    normalized_candidates = [CandidateRecord.from_dict(c).to_dict() for c in id_locked]
+    payload: dict[str, Any] = {
         "schema_version": "2.0",
         "collected_at": datetime.now(settings.tz).isoformat(),
         "run_date": run_date,
@@ -123,6 +98,9 @@ def build_checkpoint_payload(
         "duplicate_candidates": collection.duplicate_candidates,
         "candidates": normalized_candidates,
     }
+    if collection.overflow_candidates:
+        payload["overflow_candidates"] = list(collection.overflow_candidates)
+    return payload
 
 
 def run_collection_stage(

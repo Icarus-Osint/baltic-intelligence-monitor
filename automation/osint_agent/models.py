@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 from urllib.parse import urlparse
@@ -152,3 +153,34 @@ def mark_not_inspected_beyond_limit(record: CandidateRecord | dict[str, Any]) ->
     if rec.inspection_state == "not_inspected" and rec.page_access_status == NOT_INSPECTED_STATUS:
         rec.page_access_status = NOT_INSPECTED_BEYOND_LIMIT_STATUS
     return rec
+
+
+def assign_candidate_ids(candidates: Sequence[CandidateRecord | dict[str, Any]]) -> list[dict[str, Any]]:
+    """Assign deterministic, unique C001..CNNN IDs while preserving any already-valid unique IDs."""
+    items: list[dict[str, Any]] = [
+        c.to_dict() if isinstance(c, CandidateRecord) else dict(c)
+        for c in candidates
+    ]
+    used_ids: set[str] = set()
+    assigned: list[dict[str, Any]] = []
+    needs_id_indices: list[int] = []
+
+    for idx, copy_item in enumerate(items):
+        cid = str(copy_item.get("candidate_id") or "").strip()
+        if cid and cid not in used_ids:
+            copy_item["candidate_id"] = cid
+            used_ids.add(cid)
+        else:
+            needs_id_indices.append(idx)
+        assigned.append(copy_item)
+
+    next_num = 1
+    for idx in needs_id_indices:
+        while f"C{next_num:03d}" in used_ids:
+            next_num += 1
+        new_cid = f"C{next_num:03d}"
+        assigned[idx]["candidate_id"] = new_cid
+        used_ids.add(new_cid)
+        next_num += 1
+
+    return assigned

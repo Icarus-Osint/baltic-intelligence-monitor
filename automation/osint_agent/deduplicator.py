@@ -21,6 +21,10 @@ class DuplicateRecord:
     discovery_category: str
     title: str
     reason: str = "duplicate_normalized_url"
+    domain: str = ""
+    language: str = "Unknown"
+    source_country: str = "Unknown"
+    gdelt_seen_date: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -82,6 +86,10 @@ def deduplicate_candidates(
                 normalized_url=norm_key,
                 discovery_category=rec.discovery_category,
                 title=rec.title,
+                domain=rec.domain,
+                language=rec.language,
+                source_country=rec.source_country,
+                gdelt_seen_date=rec.gdelt_seen_date,
             )
             duplicate_records.append(dup)
             logging.info(

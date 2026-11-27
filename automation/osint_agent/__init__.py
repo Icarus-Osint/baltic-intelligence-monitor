@@ -1,4 +1,4 @@
-"""Shared infrastructure for the Baltic OSINT Research Agent (Phases 1–2)."""
+"""Shared infrastructure for the Baltic OSINT Research Agent (Phases 1–3)."""
 
 from .config import (
     DEFAULT_GDELT_SEARCHES,
@@ -50,6 +50,7 @@ from .logging_utils import (
 from .models import (
     ALLOWED_INSPECTION_STATES,
     CandidateRecord,
+    assign_candidate_ids,
     mark_not_inspected_beyond_limit,
 )
 from .url_utils import (
@@ -79,6 +80,7 @@ __all__ = [
     "TRACKING_QUERY_PARAMS",
     "TRACKING_QUERY_PREFIXES",
     "allocate_output_path",
+    "assign_candidate_ids",
     "build_gdelt_http_policy",
     "build_gemini_http_options",
     "build_llm_http_policy",

@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -207,6 +208,11 @@ def _chain_first(first: bytes | bytearray, rest):
         yield item
 
 
+def _endpoint_key(url: str) -> str:
+    parsed = urlparse((url or "").strip())
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{parsed.path}"
+
+
 class HttpClient:
     """Explicit-policy HTTP client wrapping a requests.Session with zero transport retries."""
 
@@ -216,10 +222,13 @@ class HttpClient:
         secrets: Iterable[str] = (),
         sleep_fn: Callable[[float], None] = time.sleep,
         session: requests.Session | None = None,
+        clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.policy = policy
         self._secrets = list(secrets)
         self._sleep = sleep_fn
+        self._clock = clock_fn
+        self._deferred_endpoints: dict[str, tuple[float, float, int]] = {}
         if session is not None:
             self._session = session
         else:
@@ -246,6 +255,27 @@ class HttpClient:
         json_body: dict | None = None,
         allow_redirects: bool = True,
     ) -> HttpFetchResult:
+        endpoint = _endpoint_key(url)
+        active_defer = self._deferred_endpoints.get(endpoint)
+        if active_defer is not None:
+            defer_until, orig_ra, orig_status = active_defer
+            now = self._clock()
+            if now < defer_until:
+                remaining = defer_until - now
+                return HttpFetchResult(
+                    ok=False,
+                    status_code=orig_status,
+                    final_url=url,
+                    error=(
+                        f"Endpoint deferred due to prior Retry-After {orig_ra:.1f}s "
+                        f"({remaining:.1f}s remaining); request skipped"
+                    ),
+                    error_type="deferred_retry_after",
+                    attempts=0,
+                    retry_after_used=orig_ra,
+                )
+            self._deferred_endpoints.pop(endpoint, None)
+
         req_headers = {"User-Agent": self.policy.user_agent}
         if headers:
             req_headers.update(headers)
@@ -306,6 +336,7 @@ class HttpClient:
                 ra_raw = resp_headers.get("Retry-After") or resp_headers.get("retry-after")
                 ra = parse_retry_after_seconds(ra_raw) if self.policy.respect_retry_after else None
                 if ra is not None and ra > self.policy.max_retry_after_sec:
+                    self._deferred_endpoints[endpoint] = (self._clock() + ra, ra, status)
                     close_fn = getattr(resp, "close", None)
                     if callable(close_fn):
                         try:

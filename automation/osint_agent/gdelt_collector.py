@@ -67,6 +67,7 @@ class GdeltCollectionResult:
     zero_result_categories: list[str] = field(default_factory=list)
     duplicate_candidates: list[dict[str, Any]] = field(default_factory=list)
     truncated_by_pool_cap: int = 0
+    overflow_candidates: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def all_queries_failed(self) -> bool:
@@ -78,6 +79,7 @@ class GdeltCollectionResult:
             "unique_count": self.unique_count,
             "duplicate_count": self.duplicate_count,
             "truncated_by_pool_cap": self.truncated_by_pool_cap,
+            "overflow_candidates_count": len(self.overflow_candidates),
             "queries": [d.to_dict() for d in self.diagnostics],
             "coverage_gaps": self.coverage_gaps,
             "zero_result_categories": self.zero_result_categories,
@@ -250,8 +252,34 @@ def collect_gdelt_categories(
     diagnostics: list[GdeltQueryDiagnostic] = []
     coverage_gaps: list[dict[str, Any]] = []
     zero_result_categories: list[str] = []
+    deferred_endpoint_info: tuple[float, int | None, str] | None = None
 
     for idx, (category, query) in enumerate(searches):
+        if deferred_endpoint_info is not None:
+            def_ra, def_status, def_source_cat = deferred_endpoint_info
+            diag = GdeltQueryDiagnostic(
+                category=category,
+                query=query,
+                status="error_deferred_retry_after",
+                http_status=def_status,
+                returned_count=0,
+                attempts=0,
+                retry_after_used=def_ra,
+                error=(
+                    f"Skipped query due to active endpoint Retry-After {def_ra:.1f}s "
+                    f"deferral triggered by category '{def_source_cat}'"
+                ),
+            )
+            diagnostics.append(diag)
+            coverage_gaps.append({
+                "category": category,
+                "status": diag.status,
+                "http_status": diag.http_status,
+                "error": diag.error,
+                "retry_after_requested_sec": def_ra,
+            })
+            continue
+
         if query_fn is not None:
             raw_res = query_fn(query, start_utc, end_utc, category)
         else:
@@ -284,6 +312,13 @@ def collect_gdelt_categories(
         diagnostics.append(q_res.diagnostic)
         all_raw_items.extend(q_res.articles)
 
+        if q_res.diagnostic.status == "error_deferred_retry_after" and q_res.diagnostic.retry_after_used is not None:
+            deferred_endpoint_info = (
+                float(q_res.diagnostic.retry_after_used),
+                q_res.diagnostic.http_status,
+                category,
+            )
+
         if q_res.diagnostic.status.startswith("error_"):
             gap_entry: dict[str, Any] = {
                 "category": category,
@@ -297,7 +332,11 @@ def collect_gdelt_categories(
         elif q_res.diagnostic.status == "ok_empty":
             zero_result_categories.append(category)
 
-        if idx < len(searches) - 1 and cfg.gdelt_request_interval_sec > 0:
+        if (
+            deferred_endpoint_info is None
+            and idx < len(searches) - 1
+            and cfg.gdelt_request_interval_sec > 0
+        ):
             sleep_fn(cfg.gdelt_request_interval_sec)
 
     dedup = deduplicate_candidates(all_raw_items)
@@ -308,7 +347,8 @@ def collect_gdelt_categories(
         )
 
     capped_records = [rec.to_dict() for rec in dedup.unique_candidates[: cfg.max_unique_candidates]]
-    truncated_count = max(0, dedup.unique_count - len(capped_records))
+    overflow_records = [rec.to_dict() for rec in dedup.unique_candidates[cfg.max_unique_candidates :]]
+    truncated_count = len(overflow_records)
 
     return GdeltCollectionResult(
         candidates=capped_records,
@@ -320,6 +360,7 @@ def collect_gdelt_categories(
         zero_result_categories=zero_result_categories,
         duplicate_candidates=[d.to_dict() for d in dedup.duplicate_records],
         truncated_by_pool_cap=truncated_count,
+        overflow_candidates=overflow_records,
     )
 
 

@@ -1,0 +1,782 @@
+"""Provider-agnostic OSINT analysis pipeline (prompt prep, budgeting, execution, validation, accounting)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from ..config import load_settings
+from ..config_loader import GuardrailsConfig, load_pricing_config
+from ..export.json_exporter import export_raw_batch_json
+from ..models import assign_candidate_ids
+from ..providers.base import (
+    BaseLLMProvider,
+    ProviderRequest,
+    ProviderResponse,
+    calculate_cost_usd,
+    calculate_worst_case_cost_usd,
+)
+from ..url_utils import normalize_url_for_comparison
+from ..validation.accounting import synthesize_consolidated_output
+from ..validation.provenance import make_non_valid_entry, validate_structured_batch
+from .collect import load_checkpoint_candidates
+
+CompletionFn = Callable[[list[dict[str, str]], int, list[dict[str, Any]]], tuple[int, dict[str, Any], str]]
+
+
+def slugify_model(model: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9]+", "_", model).strip("_").lower()
+
+
+def extract_checkpoint_context(json_path: Path, tz: ZoneInfo) -> dict[str, Any]:
+    """Load candidate inventory plus window, pool count, sample_mode, and coverage_gaps metadata."""
+    raw_payload, candidates = load_checkpoint_candidates(json_path)
+    run_date = str(raw_payload.get("run_date") or "").strip()
+    if not run_date:
+        from datetime import datetime
+
+        run_date = datetime.now(tz).date().isoformat()
+    window = raw_payload.get("research_window") or {}
+    start_date = str(window.get("start") or run_date)
+    end_date = str(window.get("end") or run_date)
+    total_pool_count = int(raw_payload.get("total_pool_count") or len(candidates))
+    raw_sample_flag = raw_payload.get("sample_mode")
+    explicit_sample_mode = raw_sample_flag if isinstance(raw_sample_flag, bool) else None
+    coverage_gaps = list(raw_payload.get("coverage_gaps") or [])
+    zero_result_categories = list(raw_payload.get("zero_result_categories") or [])
+    return {
+        "run_date": run_date,
+        "start_date": start_date,
+        "end_date": end_date,
+        "candidates": candidates,
+        "total_pool_count": total_pool_count,
+        "explicit_sample_mode": explicit_sample_mode,
+        "coverage_gaps": coverage_gaps,
+        "zero_result_categories": zero_result_categories,
+    }
+
+
+def select_stratified_sample(candidates: list[dict[str, Any]], sample_size: int) -> list[dict[str, Any]]:
+    if sample_size <= 0 or sample_size >= len(candidates):
+        return list(candidates)
+
+    selected: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+
+    def add_item(item: dict[str, Any]) -> None:
+        key = item.get("url", "")
+        if key and key not in seen_urls and len(selected) < sample_size:
+            seen_urls.add(key)
+            selected.append(item)
+
+    def is_http_200(item: dict[str, Any]) -> bool:
+        return "HTTP 200" in str(item.get("page_access_status", ""))
+
+    for item in candidates:
+        if item.get("discovery_category") == "De-Russification" and is_http_200(item):
+            add_item(item)
+
+    for item in candidates:
+        if not is_http_200(item) and item.get("discovery_category") == "De-Russification":
+            add_item(item)
+            break
+    else:
+        for item in candidates:
+            if not is_http_200(item):
+                add_item(item)
+                break
+
+    buckets = {
+        cat: [c for c in candidates if c.get("discovery_category") == cat and is_http_200(c) and c.get("url") not in seen_urls]
+        for cat in ("Regional actors", "Lithuania", "Ukraine")
+    }
+    while len(selected) < sample_size and any(buckets.values()):
+        for cat in ("Regional actors", "Lithuania", "Ukraine"):
+            if buckets[cat] and len(selected) < sample_size:
+                add_item(buckets[cat].pop(0))
+
+    for item in candidates:
+        if len(selected) >= sample_size:
+            break
+        add_item(item)
+
+    return selected
+
+
+def chunk_candidates(candidates: list[dict[str, Any]], batch_size: int) -> list[list[dict[str, Any]]]:
+    size = max(1, int(batch_size))
+    return [candidates[i : i + size] for i in range(0, len(candidates), size)]
+
+
+def build_candidate_payload(
+    candidates: list[dict[str, Any]],
+    *,
+    include_urls: bool = False,
+    include_normalized_url: bool = False,
+) -> list[dict[str, Any]]:
+    """Build model-facing candidate JSON, omitting URLs in candidate-ID mode to prevent URL mutation."""
+    payload = []
+    for item in candidates:
+        entry: dict[str, Any] = {}
+        if item.get("candidate_id"):
+            entry["candidate_id"] = item.get("candidate_id", "")
+        elif not include_normalized_url:
+            entry["candidate_id"] = item.get("candidate_id", "")
+        entry["title_from_gdelt"] = item.get("title", "")
+        if include_urls:
+            entry["original_url"] = item.get("url", "")
+            if include_normalized_url:
+                entry["normalized_url_for_comparison"] = item.get(
+                    "normalized_url",
+                    normalize_url_for_comparison(str(item.get("url") or "")),
+                )
+            entry["final_url_after_redirect"] = item.get("final_url", "")
+        entry.update({
+            "publisher_domain": item.get("domain", ""),
+            "publisher_from_page": item.get("publisher_from_page", ""),
+            "language": item.get("language", ""),
+            "source_country": item.get("source_country", ""),
+            "gdelt_seen_date_not_publication_date": item.get("gdelt_seen_date", ""),
+            "discovery_category": item.get("discovery_category", ""),
+        })
+        if include_normalized_url:
+            entry["inspection_state"] = item.get("inspection_state", "not_inspected")
+        entry.update({
+            "page_access_status": item.get("page_access_status", ""),
+            "page_title": item.get("page_title", ""),
+            "publication_date_from_page": item.get("publication_date_from_page", ""),
+            "page_text_excerpt": item.get("page_text_excerpt", ""),
+        })
+        payload.append(entry)
+    return payload
+
+
+def build_legacy_prompt(
+    template: str,
+    candidates: list[dict[str, Any]],
+    start_date: str,
+    end_date: str,
+    run_date: str,
+    *,
+    is_sample: bool = False,
+    include_normalized_url: bool = False,
+) -> str:
+    """Build single-call legacy Markdown discovery prompt."""
+    source_blob = json.dumps(
+        build_candidate_payload(
+            candidates,
+            include_urls=True,
+            include_normalized_url=include_normalized_url,
+        ),
+        ensure_ascii=False,
+        indent=2,
+    )
+    sample_guard = ""
+    if is_sample:
+        sample_guard = (
+            f"\n\n## ÖRNEKLEM TEST NOTU\n"
+            f"Bu çalışma {len(candidates)} adaylık örneklemdir. Yalnızca verilen adayları analiz et, yeni URL veya kaynak ekleme.\n"
+        )
+    return (
+        template.replace("{START_DATE}", start_date)
+        .replace("{END_DATE}", end_date)
+        .replace("{RUN_DATE}", run_date)
+        .replace("{CANDIDATE_COUNT}", str(len(candidates)))
+        + sample_guard
+        + "\n\n## GDELT tarafından bulunan aday kayıtlar\n"
+        + "Aşağıdaki JSON tek kaynak keşif havuzudur. JSON'da olmayan URL veya kaynak ekleme.\n\n"
+        + source_blob
+    )
+
+
+def build_structured_messages(
+    template: str,
+    candidates: list[dict[str, Any]],
+    start_date: str,
+    end_date: str,
+    run_date: str,
+    batch_index: int = 1,
+    total_batches: int = 1,
+) -> list[dict[str, str]]:
+    """Build shared candidate-ID-locked structured JSON prompt messages."""
+    source_blob = json.dumps(build_candidate_payload(candidates, include_urls=False), ensure_ascii=False, indent=2)
+    system_prompt = (
+        "Sen Baltık çalışmaları, Rusya/Ukrayna güvenliği ve medya analizi alanında çalışan titiz bir "
+        "OSINT kaynak sınıflandırma asistanısın. Yanıtın YALNIZCA geçerli, eksiksiz tek bir JSON nesnesi olmalıdır.\n\n"
+        "KESİN KURALLAR (ASLA İHLAL ETME):\n"
+        "1. ADAY KİMLİĞİ (`candidate_id`) VE URL KURALI:\n"
+        "   - Her kaydı YALNIZCA girdide verilen birebir `candidate_id` (ör. `C001`) ile tanımla.\n"
+        "   - `records` veya `top_5_valuable_candidate_ids` içine URL KOPYALAMA, YAZMA veya UYDURMA; orijinal URL, yönlendirme URL'si, "
+        "tarih, dil ve yayıncı alanları Python tarafından girdi JSON'undan otomatik geri yüklenir.\n"
+        "2. İKİ AŞAMALI DOĞRULAMA VE METİN TUTARLILIĞI:\n"
+        "   - `Verified` etiketini ASLA kullanma.\n"
+        "   - `page_access_verification_status`: Girdide `page_access_status` içinde 'HTTP 200' VE dolu bir `page_text_excerpt` "
+        "varsa `Partially verified`; aksi hâlde `Not verified` yaz.\n"
+        "   - `factual_claim_verification_status`: Her zaman `Pending Antigravity primary inspection` yaz.\n"
+        "   - KRİTİK TUTARLILIK: Eğer girdide `page_text_excerpt` DOLU ise, mutlaka çıkarılan sayfa metnini özetle ve ASLA "
+        "'Sayfa içeriğine otomatik erişilemedi' veya 'yalnızca GDELT başlığı mevcuttur' yazma! Yalnızca `page_text_excerpt` BOŞ "
+        "olduğunda sayfa içeriğine erişilemediğini açıkça belirt ve başlıktan gövde içeriği tahmin etme.\n"
+        "3. BAŞLIK VE YAYIN TARİHİ KORUMASI: İmla/noktalama temizliği önereceksen bunu ayrı `normalized_title` alanına yaz "
+        "(gerekmiyorsa `\"\"` bırak). `original_title`, `publication_date`, `publication_language` ve `publisher_country` "
+        "değerlerini girdiyle tutarlı tut; `gdelt_seen_date_not_publication_date` değerini yayın tarihi olarak kullanma.\n"
+        "4. KAYNAK TÜRÜ AYRIMI: `source_type` alanı şu 5 değerden biri olmalıdır: "
+        "`News Article`, `Opinion/Commentary`, `Government/Official Document`, `Academic Publication`, `Think Tank Report`. "
+        "Haber/gazete/blog sitelerini asla `Government/Official Document` veya `Academic Publication` olarak işaretleme; "
+        "`is_primary_official_document` bunlarda `false` boolean olmalıdır.\n"
+        "5. COĞRAFYA AYRIMI: `geographic_relevance` alanında yayıncının ülkesini değil, metinde GERÇEKTEN ele alınan ülke/bölgeleri yaz.\n"
+        "6. TEZ İLİŞKİSİ SINIFLAMASI (4 DÜZEY — ABARTMA YASAK):\n"
+        "   Her Baltık/Litvanya/Ukrayna haberini OTOMATİK OLARAK `Direct` işaretleme! `thesis_relevance_tier` yalnız şu 4 değerden biri olabilir:\n"
+        "   - `Direct`: YALNIZCA Estonya veya Letonya'daki de-Rusifikasyon, Rusça konuşan azınlıklar, dil/eğitim/vatandaşlık/medya/anıt/kilise "
+        "politikaları veya dış krize iç politika tepkisi hakkında AÇIK kanıt varsa.\n"
+        "   - `Indirect`: Litvanya, Polonya veya bölgesel karşılaştırma açısından faydalı bağlam ya da azınlık/medya karşılaştırma verisi sunuyorsa.\n"
+        "   - `Background`: Doğrudan analitik bağ olmaksızın genel jeopolitik, NATO, Ukrayna savaşı veya tarihsel arka plan sunuyorsa.\n"
+        "   - `Irrelevant`: Araştırma soruları ile anlamlı bağlantısı yoksa (yine de kaydı DÜŞÜRME, `Irrelevant` olarak raporla).\n"
+        "7. TAM KAPSAM VE SIFIR UYDURMA: Partideki TÜM `candidate_id` değerleri için (`records` dizisinde her `candidate_id` için tam 1 kayıt) çıktı üret."
+    )
+
+    user_prompt = (
+        f"Araştırma penceresi: {start_date} – {end_date} | Çalıştırma tarihi: {run_date} | "
+        f"Parti: {batch_index}/{total_batches} | Partideki aday sayısı: {len(candidates)}\n"
+        f"Tez odağı: Dış Krizin İç Siyasete Etkisi: Letonya ve Estonya'da De-Rusifikasyon.\n"
+        "Aşağıdaki şemaya birebir uyan tek bir JSON nesnesi döndür (URL ekleme; her kaydı `candidate_id` ile referansla):\n"
+        "{\n"
+        '  "executive_summary": "Bu parti için kısa değerlendirme (Türkçe)",\n'
+        '  "official_document_gap_note": "Partide resmî birincil belge bulunup bulunmadığına dair açık not",\n'
+        '  "records": [\n'
+        "    {\n"
+        '      "candidate_id": "girdideki birebir candidate_id (ör. C001)",\n'
+        '      "normalized_title": "yalnızca temizlenmiş başlık önerisi varsa, yoksa boş string",\n'
+        '      "publisher": "yayıncı kuruluş",\n'
+        '      "event_date": "olay tarihi açıkça biliniyorsa veya Belirlenemedi",\n'
+        '      "source_type": "News Article | Opinion/Commentary | Government/Official Document | Academic Publication | Think Tank Report",\n'
+        '      "is_primary_official_document": false,\n'
+        '      "geographic_relevance": ["gerçekte konu edilen ülke/bölgeler"],\n'
+        '      "page_access_verification_status": "Partially verified | Not verified",\n'
+        '      "factual_claim_verification_status": "Pending Antigravity primary inspection",\n'
+        '      "content_summary": "page_text_excerpt doluysa metne dayalı özet (asla erişilemedi yazma); boşsa sayfa metni yok notu",\n'
+        '      "thesis_relevance_tier": "Direct | Indirect | Background | Irrelevant",\n'
+        '      "thesis_relevance": "seçilen düzeyin kanıta dayalı gerekçesi (abartısız ve dürüst)",\n'
+        '      "reliability_notes": "sahiplik/siyasi konum/erişim durumu ve Antigravity tarafından neyin kontrol edilmesi gerektiği"\n'
+        "    }\n"
+        "  ],\n"
+        '  "top_5_valuable_candidate_ids": ["bu partide tez açısından en değerli en fazla 5 girdi candidate_id"],\n'
+        '  "research_questions": ["bu kayıtlara dayalı en fazla 3 araştırma sorusu"],\n'
+        '  "verification_priorities": ["Antigravity tarafından doğrulanması gereken ilk 5 husus"]\n'
+        "}\n\n"
+        "## Aday JSON Girdisi\n"
+        f"{source_blob}"
+    )
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+
+def _resolve_pricing_map(
+    provider: BaseLLMProvider | None,
+    pricing_map: Mapping[str, tuple[float, float]] | None,
+) -> dict[str, tuple[float, float]]:
+    if pricing_map is not None:
+        return dict(pricing_map)
+    if provider is not None and isinstance(getattr(provider, "pricing_map", None), Mapping):
+        return dict(getattr(provider, "pricing_map"))
+    try:
+        return dict(load_pricing_config(load_settings().config_dir).model_pricing_per_m)
+    except Exception:
+        return {}
+
+
+def build_dry_run_plan(
+    template: str,
+    selected: list[dict[str, Any]],
+    start_date: str,
+    end_date: str,
+    run_date: str,
+    model: str,
+    batch_size: int,
+    max_tokens: int,
+    max_total_cost: float,
+    input_label: str,
+    *,
+    provider: BaseLLMProvider | None = None,
+    provider_name: str = "mistral",
+    pricing_map: Mapping[str, tuple[float, float]] | None = None,
+    allow_unknown_pricing: bool = False,
+) -> dict[str, Any]:
+    """Build zero-API-call batch plan and enforce strict budget / unknown-pricing visibility."""
+    eff_provider = (getattr(provider, "name", "") or provider_name or "mistral").strip().lower()
+    eff_pricing = _resolve_pricing_map(provider, pricing_map)
+    selected = assign_candidate_ids(selected)
+    batches = chunk_candidates(selected, batch_size)
+    planned = len(batches)
+    batch_estimates: list[dict[str, Any]] = []
+    total_est_prompt = 0
+    total_worst_cost: float | None = 0.0
+    all_pricing_known = True
+
+    for idx, batch_cands in enumerate(batches, start=1):
+        messages = build_structured_messages(
+            template, batch_cands, start_date, end_date, run_date, batch_index=idx, total_batches=planned
+        )
+        if provider is not None:
+            est_prompt, worst_cost = provider.estimate_worst_case_cost(model, messages, max_tokens)
+        else:
+            est_prompt, worst_cost = calculate_worst_case_cost_usd(model, messages, max_tokens, eff_pricing)
+
+        total_est_prompt += est_prompt
+        if worst_cost is None:
+            all_pricing_known = False
+            total_worst_cost = None
+            batch_within: bool = bool(allow_unknown_pricing)
+            cum_str: float | None = None
+        else:
+            if total_worst_cost is not None:
+                total_worst_cost = round(total_worst_cost + worst_cost, 8)
+                batch_within = total_worst_cost <= max_total_cost
+                cum_str = total_worst_cost
+            else:
+                batch_within = False
+                cum_str = None
+
+        batch_estimates.append({
+            "batch_index": idx,
+            "candidate_ids": [str(c.get("candidate_id") or "") for c in batch_cands],
+            "candidate_count": len(batch_cands),
+            "est_prompt_tokens": est_prompt,
+            "max_completion_tokens": max_tokens,
+            "pricing_known": worst_cost is not None,
+            "worst_case_cost_usd": worst_cost,
+            "cumulative_worst_case_usd": cum_str,
+            "within_max_total_cost": batch_within,
+        })
+
+    if all_pricing_known and total_worst_cost is not None:
+        fits_ceiling = total_worst_cost <= max_total_cost
+        cost_status = "estimated"
+    else:
+        fits_ceiling = bool(allow_unknown_pricing)
+        cost_status = "unknown_pricing_approved" if allow_unknown_pricing else "unknown_pricing_blocked"
+
+    return {
+        "mode": "dry_run_no_api_call",
+        "provider": eff_provider,
+        "input_file": input_label,
+        "run_date": run_date,
+        "model": model,
+        "pricing_known": all_pricing_known,
+        "cost_status": cost_status,
+        "allow_unknown_pricing": allow_unknown_pricing,
+        "total_candidates": len(selected),
+        "batch_size": batch_size,
+        "planned_batches": planned,
+        "max_tokens_per_batch": max_tokens,
+        "total_est_prompt_tokens": total_est_prompt,
+        "total_worst_case_completion_tokens": planned * max_tokens,
+        "total_worst_case_cost_usd": total_worst_cost,
+        "max_total_cost_usd": max_total_cost,
+        "all_batches_fit_within_ceiling": fits_ceiling,
+        "batches": batch_estimates,
+    }
+
+
+def _invoke_legacy_completion(
+    completion_fn: CompletionFn,
+    messages: list[dict[str, str]],
+    batch_index: int,
+    batch_cands: list[dict[str, Any]],
+    requested_model: str,
+    provider_name: str,
+    pricing_map: Mapping[str, tuple[float, float]],
+) -> ProviderResponse:
+    """Adapt legacy (status, data_dict, err) completion_fn to ProviderResponse without coercing missing usage."""
+    status, data, err = completion_fn(messages, batch_index, batch_cands)
+    if status != 200:
+        return ProviderResponse(
+            ok=False,
+            provider=provider_name,
+            requested_model=requested_model,
+            actual_model=requested_model,
+            http_status=status,
+            pricing_known=(requested_model in pricing_map),
+            error=err or f"HTTP {status}",
+            error_type="connection_error" if status == 0 else "http_error",
+        )
+
+    data_dict = data if isinstance(data, dict) else {}
+    actual_model = str(data_dict.get("model") or requested_model)
+    choices = data_dict.get("choices") or []
+    content = ""
+    finish_reason = ""
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        finish_reason = str(choices[0].get("finish_reason") or "").strip()
+        msg = choices[0].get("message") or {}
+        if isinstance(msg, dict):
+            content = str(msg.get("content") or "").strip()
+
+    usage = data_dict.get("usage")
+    p_tok: int | None = None
+    c_tok: int | None = None
+    t_tok: int | None = None
+    if isinstance(usage, dict):
+        raw_p = usage.get("prompt_tokens")
+        raw_c = usage.get("completion_tokens")
+        raw_t = usage.get("total_tokens")
+        if isinstance(raw_p, (int, float)) and not isinstance(raw_p, bool):
+            p_tok = int(raw_p)
+        if isinstance(raw_c, (int, float)) and not isinstance(raw_c, bool):
+            c_tok = int(raw_c)
+        if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool):
+            t_tok = int(raw_t)
+        elif p_tok is not None and c_tok is not None:
+            t_tok = p_tok + c_tok
+
+    usage_known = p_tok is not None and c_tok is not None
+    pricing_known = actual_model in pricing_map
+    est_cost = calculate_cost_usd(actual_model, p_tok, c_tok, pricing_map)
+    return ProviderResponse(
+        ok=True,
+        provider=provider_name,
+        requested_model=requested_model,
+        actual_model=actual_model,
+        raw_text=content,
+        finish_reason=finish_reason,
+        http_status=status,
+        prompt_tokens=p_tok,
+        completion_tokens=c_tok,
+        total_tokens=t_tok,
+        token_usage_available=usage_known,
+        pricing_known=pricing_known,
+        estimated_cost_usd=est_cost,
+        raw_metadata={"response_json": data_dict},
+    )
+
+
+def execute_batched_structured_pipeline(
+    template: str,
+    selected: list[dict[str, Any]],
+    start_date: str,
+    end_date: str,
+    run_date: str,
+    model: str,
+    batch_size: int,
+    max_tokens: int,
+    max_total_cost: float,
+    batch_dir: Path,
+    completion_fn: CompletionFn | None = None,
+    mode_label: str = "Structured Safeguarded Batched Run",
+    input_label: str = "",
+    total_pool_count: int = 0,
+    is_sample: bool = False,
+    stop_on_critical_provenance: bool = False,
+    allow_legacy_url_lookup: bool = False,
+    *,
+    provider: BaseLLMProvider | None = None,
+    provider_name: str = "mistral",
+    pricing_map: Mapping[str, tuple[float, float]] | None = None,
+    allow_unknown_pricing: bool = False,
+    is_offline_replay: bool = False,
+    coverage_gaps: list[dict[str, Any]] | None = None,
+    guardrails: GuardrailsConfig | None = None,
+    schema_version: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], int]:
+    """Process candidates sequentially in batches with strict cost ceiling, raw saving & zero-discard accounting."""
+    if provider is None and completion_fn is None:
+        raise ValueError("Either provider or completion_fn must be supplied.")
+
+    eff_provider = (getattr(provider, "name", "") or provider_name or "mistral").strip().lower()
+    eff_pricing = _resolve_pricing_map(provider, pricing_map)
+
+    selected = assign_candidate_ids(selected)
+    batches = chunk_candidates(selected, batch_size)
+    planned_batches = len(batches)
+    cumulative_known_cost = 0.0
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    total_tokens_sum = 0
+    all_batches_tokens_known = True
+    all_batches_pricing_known = True
+    actual_models_seen: set[str] = set()
+
+    completed_batches: list[int] = []
+    unprocessed_batches: list[int] = []
+    batch_outcomes: list[dict[str, Any]] = []
+    validated_records: list[dict[str, Any]] = []
+    rejected_records: list[dict[str, Any]] = []
+    unprocessed_records: list[dict[str, Any]] = []
+    fabricated_outputs: list[dict[str, Any]] = []
+    halt_reason = ""
+    exit_code = 0
+
+    for idx, batch_cands in enumerate(batches, start=1):
+        messages = build_structured_messages(
+            template, batch_cands, start_date, end_date, run_date, batch_index=idx, total_batches=planned_batches
+        )
+        if provider is not None:
+            est_prompt, batch_worst_cost = provider.estimate_worst_case_cost(model, messages, max_tokens)
+        else:
+            est_prompt, batch_worst_cost = calculate_worst_case_cost_usd(model, messages, max_tokens, eff_pricing)
+
+        if batch_worst_cost is None and not allow_unknown_pricing and not is_offline_replay:
+            halt_reason = f"unknown_model_pricing_blocked_before_batch_{idx}(model={model})"
+            logging.error("Model fiyatlandirmasi dogrulanamadi (%s). Katı butce politikasi geregi istek engellendi.", halt_reason)
+            for rem_idx in range(idx - 1, planned_batches):
+                unprocessed_batches.append(rem_idx + 1)
+                for c in batches[rem_idx]:
+                    unprocessed_records.append(
+                        make_non_valid_entry(c, rem_idx + 1, [halt_reason], guardrails=guardrails)
+                    )
+            exit_code = 5
+            break
+
+        if batch_worst_cost is not None and (cumulative_known_cost + batch_worst_cost) > max_total_cost:
+            halt_reason = (
+                f"max_total_cost_exceeded_before_batch_{idx}"
+                f"(cum={cumulative_known_cost:.6f}+worst={batch_worst_cost:.6f}>{max_total_cost:.4f})"
+            )
+            logging.error("Maliyet tavani asilacak (%s). Kalan partiler durduruldu.", halt_reason)
+            for rem_idx in range(idx - 1, planned_batches):
+                unprocessed_batches.append(rem_idx + 1)
+                for c in batches[rem_idx]:
+                    unprocessed_records.append(
+                        make_non_valid_entry(c, rem_idx + 1, [halt_reason], guardrails=guardrails)
+                    )
+            exit_code = 5
+            break
+
+        if provider is not None:
+            resp = provider.complete(
+                ProviderRequest(
+                    model=model,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    structured=True,
+                )
+            )
+        else:
+            assert completion_fn is not None
+            resp = _invoke_legacy_completion(
+                completion_fn, messages, idx, batch_cands, model, eff_provider, eff_pricing
+            )
+
+        if not resp.ok:
+            status_val = 0 if resp.http_status is None else int(resp.http_status)
+            if idx == 1 and status_val == 0 and resp.error_type in ("connection_error", "timeout", "network", ""):
+                halt_reason = f"batch_1_connection_error_http_0:{resp.error}"
+            else:
+                halt_reason = f"batch_{idx}_api_error_{resp.error_type or f'http_{status_val}'}:{resp.error}"
+            logging.error("Parti %d basarisiz (otomatik yeniden deneme YOK): HTTP %s | %s", idx, status_val, resp.error)
+            if not (idx == 1 and status_val == 0 and resp.error_type in ("connection_error", "timeout", "network", "")):
+                export_raw_batch_json(
+                    batch_dir,
+                    idx,
+                    {
+                        "batch_index": idx,
+                        "provider": eff_provider,
+                        "http_status": resp.http_status,
+                        "error_type": resp.error_type,
+                        "error": resp.error,
+                    },
+                )
+            for rem_idx in range(idx - 1, planned_batches):
+                unprocessed_batches.append(rem_idx + 1)
+                for c in batches[rem_idx]:
+                    unprocessed_records.append(
+                        make_non_valid_entry(c, rem_idx + 1, [halt_reason], guardrails=guardrails)
+                    )
+            exit_code = 4
+            break
+
+        actual_model = resp.actual_model or model
+        actual_models_seen.add(actual_model)
+        p_tok = resp.prompt_tokens
+        c_tok = resp.completion_tokens
+        t_tok = resp.total_tokens
+
+        if resp.token_usage_available and p_tok is not None and c_tok is not None:
+            total_prompt_tokens += p_tok
+            total_completion_tokens += c_tok
+            total_tokens_sum += t_tok if t_tok is not None else (p_tok + c_tok)
+        else:
+            all_batches_tokens_known = False
+
+        if resp.pricing_known:
+            batch_cost = resp.estimated_cost_usd
+        else:
+            batch_cost = None
+            all_batches_pricing_known = False
+
+        if batch_cost is not None:
+            cumulative_known_cost = round(cumulative_known_cost + batch_cost, 8)
+        elif not is_offline_replay:
+            if not resp.token_usage_available:
+                all_batches_tokens_known = False
+            if not resp.pricing_known:
+                all_batches_pricing_known = False
+
+        raw_batch_file = export_raw_batch_json(
+            batch_dir,
+            idx,
+            {
+                "batch_index": idx,
+                "provider": eff_provider,
+                "http_status": resp.http_status,
+                "actual_model": actual_model,
+                "finish_reason": resp.finish_reason,
+                "estimated_worst_case_prompt_tokens": est_prompt,
+                "token_usage_available": resp.token_usage_available,
+                "usage": {
+                    "prompt_tokens": p_tok,
+                    "completion_tokens": c_tok,
+                    "total_tokens": t_tok,
+                },
+                "pricing_known": resp.pricing_known,
+                "estimated_cost_usd": batch_cost,
+                "input_candidate_ids": [str(c.get("candidate_id") or "") for c in batch_cands],
+                "input_urls": [str(c.get("url") or "") for c in batch_cands],
+                "raw_content": resp.raw_text,
+            },
+        )
+
+        outcome = validate_structured_batch(
+            resp.raw_text,
+            resp.finish_reason,
+            batch_cands,
+            batch_index=idx,
+            allow_legacy_url_lookup=allow_legacy_url_lookup,
+            guardrails=guardrails,
+        )
+        outcome["audit"]["provider"] = eff_provider
+        outcome["audit"]["http_status"] = resp.http_status
+        outcome["audit"]["actual_model"] = actual_model
+        outcome["audit"]["token_usage_available"] = resp.token_usage_available
+        outcome["audit"]["prompt_tokens"] = p_tok
+        outcome["audit"]["completion_tokens"] = c_tok
+        outcome["audit"]["total_tokens"] = t_tok
+        outcome["audit"]["pricing_known"] = resp.pricing_known
+        outcome["audit"]["estimated_cost_usd"] = batch_cost
+        outcome["audit"]["raw_batch_file"] = str(raw_batch_file)
+
+        batch_outcomes.append(outcome)
+        completed_batches.append(idx)
+        validated_records.extend(outcome["validated_records"])
+        rejected_records.extend(outcome["rejected_or_incomplete_records"])
+        fabricated_outputs.extend(outcome["fabricated_outputs"])
+
+        cost_log_str = f"${batch_cost:.6f}" if batch_cost is not None else "unknown"
+        cum_log_str = f"${cumulative_known_cost:.6f}" if (all_batches_pricing_known and all_batches_tokens_known) else f"partial(${cumulative_known_cost:.6f})"
+        logging.info(
+            "Parti %d/%d tamamlandi: provider=%s HTTP=%s finish=%s valid=%d rejected=%d err=%d cost=%s cum=%s",
+            idx,
+            planned_batches,
+            eff_provider,
+            resp.http_status,
+            resp.finish_reason,
+            len(outcome["validated_records"]),
+            len(outcome["rejected_or_incomplete_records"]),
+            outcome["audit"]["total_error_count"],
+            cost_log_str,
+            cum_log_str,
+        )
+
+        is_critical_provenance_failure = bool(
+            outcome["audit"]["malformed_json"]
+            or outcome["audit"]["url_provenance_errors"]
+            or outcome["audit"]["candidate_id_errors"]
+            or outcome["audit"]["duplicate_candidate_ids"]
+        )
+        if stop_on_critical_provenance and is_critical_provenance_failure:
+            halt_reason = f"critical_provenance_failure_in_batch_{idx}"
+            logging.error(
+                "Kritik provenans dogrulama hatasi (parti %d). Kalan partiler durduruldu: malformed=%s url_errs=%d cid_errs=%d dup_cids=%d",
+                idx,
+                outcome["audit"]["malformed_json"],
+                len(outcome["audit"]["url_provenance_errors"]),
+                len(outcome["audit"]["candidate_id_errors"]),
+                len(outcome["audit"]["duplicate_candidate_ids"]),
+            )
+            for rem_idx in range(idx, planned_batches):
+                unprocessed_batches.append(rem_idx + 1)
+                for c in batches[rem_idx]:
+                    unprocessed_records.append(
+                        make_non_valid_entry(c, rem_idx + 1, [halt_reason], guardrails=guardrails)
+                    )
+            exit_code = 6
+            break
+
+    if not batch_outcomes:
+        out_p_tok: int | None = 0
+        out_c_tok: int | None = 0
+        out_t_tok: int | None = 0
+        out_cost: float | None = 0.0
+        token_usage_known = False
+        cost_status = "zero_spent_blocked"
+    else:
+        token_usage_known = all_batches_tokens_known
+        out_p_tok = total_prompt_tokens if all_batches_tokens_known else None
+        out_c_tok = total_completion_tokens if all_batches_tokens_known else None
+        out_t_tok = total_tokens_sum if all_batches_tokens_known else None
+
+        if is_offline_replay:
+            out_cost = cumulative_known_cost if all_batches_tokens_known else None
+            cost_status = "offline_replay_zero_api_cost"
+        elif not all_batches_tokens_known:
+            out_cost = None
+            cost_status = "unknown_token_usage"
+        elif not all_batches_pricing_known:
+            out_cost = None
+            cost_status = "unknown_pricing"
+        else:
+            out_cost = cumulative_known_cost
+            cost_status = "calculated"
+
+    eff_schema = schema_version or (
+        "gemini_osint_v3_candidate_id" if eff_provider == "gemini" else "mistral_osint_v3_candidate_id"
+    )
+    meta_info = {
+        "provider": eff_provider,
+        "schema_version": eff_schema,
+        "mode_label": mode_label,
+        "run_date": run_date,
+        "start_date": start_date,
+        "end_date": end_date,
+        "requested_model": model,
+        "actual_model": ", ".join(sorted(actual_models_seen)) or model,
+        "sample_mode": is_sample,
+        "batch_size": batch_size,
+        "max_tokens_per_batch": max_tokens,
+        "planned_batch_count": planned_batches,
+        "completed_batches": completed_batches,
+        "unprocessed_batches": unprocessed_batches,
+        "total_pool_count": total_pool_count,
+        "selected_count": len(selected),
+        "token_usage_known": token_usage_known,
+        "prompt_tokens": out_p_tok,
+        "completion_tokens": out_c_tok,
+        "total_tokens": out_t_tok,
+        "pricing_known": all_batches_pricing_known,
+        "cost_status": cost_status,
+        "estimated_cost_usd": out_cost,
+        "max_total_cost_usd": max_total_cost,
+        "retry_policy": "zero_automatic_retries",
+        "halt_reason": halt_reason,
+        "input_file": input_label,
+        "raw_batch_dir": str(batch_dir),
+        "coverage_gaps": list(coverage_gaps or []),
+    }
+
+    consolidated, consolidated_audit = synthesize_consolidated_output(
+        selected,
+        batch_outcomes,
+        validated_records,
+        rejected_records,
+        unprocessed_records,
+        fabricated_outputs,
+        meta_info,
+        guardrails=guardrails,
+    )
+    return consolidated, consolidated_audit, exit_code
