@@ -16,6 +16,10 @@
 !automation/remove_weekly_task.ps1
 !automation/tests/
 !automation/tests/*.py
+!automation/tests/fixtures/
+!automation/tests/fixtures/*.json
+!automation/tests/fixtures/*.md
+!automation/tests/fixtures/*.csv
 !automation/config/
 !automation/config/*.json
 !automation/osint_agent/

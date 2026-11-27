@@ -12,6 +12,7 @@ import run_gemini_research as rg
 import run_mistral_research as rm
 import test_mistral_connection as tmc
 from tests.helpers import (
+    DISCOVERY_PROMPT_MD,
     GDELT_2026_11_22,
     MISTRAL_SAMPLE_CANDS,
     MISTRAL_SAMPLE_STRUCTURED,
@@ -25,6 +26,7 @@ class IndependentProvidersAndCLITests(OfflineTestCase):
         logs = self.tmp_dir / "logs"
         with mock.patch.object(rm, "MISTRAL_INBOX_DIR", inbox), \
              mock.patch.object(rm, "LOG_DIR", logs), \
+             mock.patch.object(rm, "PROMPT_FILE", DISCOVERY_PROMPT_MD), \
              mock.patch.object(
                  sys,
                  "argv",
@@ -59,6 +61,7 @@ class IndependentProvidersAndCLITests(OfflineTestCase):
         )
         with mock.patch.object(rg, "INBOX_DIR", inbox), \
              mock.patch.object(rg, "LOG_DIR", logs), \
+             mock.patch.object(rg, "PROMPT_FILE", DISCOVERY_PROMPT_MD), \
              mock.patch.object(rg, "load_dotenv"), \
              mock.patch.dict(os.environ, {"GEMINI_API_KEY": "FAKE_GEMINI_TEST_KEY"}, clear=False), \
              mock.patch.object(
@@ -108,26 +111,34 @@ class IndependentProvidersAndCLITests(OfflineTestCase):
             self.assertEqual(tmc.main(), 2)  # Missing .env
 
         fake_env.write_text("MISTRAL_API_KEY=FAKE_MISTRAL_KEY_123\n", encoding="utf-8")
-        resp_ok = mock.Mock(status_code=200)
-        resp_ok.json.return_value = {
+        body = json.dumps({
             "model": "ministral-3b-latest",
             "choices": [{"message": {"content": "MISTRAL_OK"}}],
             "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
-        }
+        })
+        resp_ok = mock.Mock(
+            status_code=200,
+            url=tmc.ENDPOINT,
+            headers={"Content-Type": "application/json"},
+            text=body,
+            content=body.encode("utf-8"),
+        )
         with mock.patch.object(tmc, "ENV_FILE", fake_env), \
              mock.patch.dict(os.environ, {"MISTRAL_API_KEY": "FAKE_MISTRAL_KEY_123"}, clear=False), \
-             mock.patch("requests.post", return_value=resp_ok) as mp:
+             mock.patch("requests.Session.request", return_value=resp_ok) as mr:
             rc = tmc.main()
         self.assertEqual(rc, 0)
-        self.assertEqual(mp.call_count, 1)
+        self.assertEqual(mr.call_count, 1)
 
     def test_cli_compatibility_and_exit_codes(self) -> None:
         logs = self.tmp_dir / "logs"
         with mock.patch.object(rm, "LOG_DIR", logs), \
+             mock.patch.object(rm, "PROMPT_FILE", DISCOVERY_PROMPT_MD), \
              mock.patch.object(sys, "argv", ["run_mistral_research.py"]):
             self.assertEqual(rm.main(), 2)
 
         with mock.patch.object(rm, "LOG_DIR", logs), \
+             mock.patch.object(rm, "PROMPT_FILE", DISCOVERY_PROMPT_MD), \
              mock.patch.object(
                  sys,
                  "argv",
@@ -167,7 +178,6 @@ class IndependentProvidersAndCLITests(OfflineTestCase):
         self.assertEqual(end_date, "2026-11-22")
         self.assertEqual(len(cands), 77)
         self.assertEqual(total_pool, 77)
-        # First 60 contain 15 keys; items #61-#77 contain 7 keys -> snapshot handles both without crashing
         cands = rm.assign_candidate_ids(cands)
         snap_first = rm.build_input_snapshot(cands[0])
         snap_last = rm.build_input_snapshot(cands[76])

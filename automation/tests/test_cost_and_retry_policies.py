@@ -12,7 +12,9 @@ import requests
 import run_gemini_research as rg
 import run_mistral_research as rm
 import test_mistral_connection as tmc
-from tests.helpers import GDELT_2026_11_22, OfflineTestCase
+from osint_agent.http_client import HttpClient, build_gemini_http_options, build_llm_http_policy
+from osint_agent.config import load_settings
+from tests.helpers import DISCOVERY_PROMPT_MD, GDELT_2026_11_22, OfflineTestCase
 
 
 class CostAndRetryPolicyTests(OfflineTestCase):
@@ -21,6 +23,7 @@ class CostAndRetryPolicyTests(OfflineTestCase):
         logs = self.tmp_dir / "logs"
         with mock.patch.object(rm, "MISTRAL_INBOX_DIR", inbox), \
              mock.patch.object(rm, "LOG_DIR", logs), \
+             mock.patch.object(rm, "PROMPT_FILE", DISCOVERY_PROMPT_MD), \
              mock.patch.object(
                  sys,
                  "argv",
@@ -46,6 +49,7 @@ class CostAndRetryPolicyTests(OfflineTestCase):
         logs = self.tmp_dir / "logs"
         with mock.patch.object(rm, "MISTRAL_INBOX_DIR", inbox), \
              mock.patch.object(rm, "LOG_DIR", logs), \
+             mock.patch.object(rm, "PROMPT_FILE", DISCOVERY_PROMPT_MD), \
              mock.patch.object(
                  sys,
                  "argv",
@@ -66,19 +70,19 @@ class CostAndRetryPolicyTests(OfflineTestCase):
         secret = "FAKE_MISTRAL_SECRET_777"
         messages = [{"role": "user", "content": "test"}]
 
-        with mock.patch("requests.post", side_effect=requests.Timeout(f"timeout {secret}")) as mp:
+        with mock.patch("requests.Session.request", side_effect=requests.Timeout(f"timeout {secret}")) as mr:
             status, data, err = rm.run_mistral_completion(secret, "mistral-small-latest", messages, 100, True)
-        self.assertEqual(mp.call_count, 1)
+        self.assertEqual(mr.call_count, 1)
         self.assertEqual(status, 0)
         self.assertEqual(data, {})
         self.assertNotIn(secret, err)
         self.assertIn("[REDACTED]", err)
 
         for code in (429, 500):
-            resp = mock.Mock(status_code=code, text=f"error {secret}")
-            with mock.patch("requests.post", return_value=resp) as mp:
+            resp = mock.Mock(status_code=code, text=f"error {secret}", content=f"error {secret}".encode(), headers={})
+            with mock.patch("requests.Session.request", return_value=resp) as mr:
                 status, _, err = rm.run_mistral_completion(secret, "mistral-small-latest", messages, 100, True)
-            self.assertEqual(mp.call_count, 1)
+            self.assertEqual(mr.call_count, 1)
             self.assertEqual(status, code)
             self.assertNotIn(secret, err)
 
@@ -86,9 +90,8 @@ class CostAndRetryPolicyTests(OfflineTestCase):
         self.assertEqual(rm.redact("key=SECRET_ABC in trace", "SECRET_ABC"), "key=[REDACTED] in trace")
         self.assertEqual(tmc.redact("Bearer SECRET_XYZ", "SECRET_XYZ"), "Bearer [REDACTED]")
 
-    @unittest.expectedFailure
-    def test_known_defect_01_gemini_exception_logging_redacts_secret(self) -> None:
-        """Known Baseline Defect #1: run_gemini_research.py L320 logs raw exceptions without redaction."""
+    def test_gemini_exception_logging_redacts_secret(self) -> None:
+        """Resolved Phase 1 Defect #1: Gemini failures scrub secrets from logs and tracebacks."""
         inbox = self.tmp_dir / "gemini_inbox"
         logs = self.tmp_dir / "logs"
         fake_secret = "FAKE_GEMINI_SECRET_999"
@@ -97,6 +100,7 @@ class CostAndRetryPolicyTests(OfflineTestCase):
 
         with mock.patch.object(rg, "INBOX_DIR", inbox), \
              mock.patch.object(rg, "LOG_DIR", logs), \
+             mock.patch.object(rg, "PROMPT_FILE", DISCOVERY_PROMPT_MD), \
              mock.patch.object(rg, "load_dotenv"), \
              mock.patch.dict(os.environ, {"GEMINI_API_KEY": fake_secret}, clear=False), \
              mock.patch.object(
@@ -127,15 +131,35 @@ class CostAndRetryPolicyTests(OfflineTestCase):
                      "http_status": 200,
                  },
              ), \
-             mock.patch.object(rg.genai, "Client", return_value=fake_client), \
+             mock.patch.object(rg.genai, "Client", return_value=fake_client) as mock_ctor, \
              mock.patch("time.sleep"):
             rc = rg.main()
 
         self.assertEqual(rc, 4)
+        # Verify Gemini client was initialized with SDK retries explicitly disabled (attempts=1)
+        http_opts = mock_ctor.call_args.kwargs.get("http_options")
+        self.assertIsNotNone(http_opts)
+        self.assertEqual(http_opts.retry_options.attempts, 1)
+
         log_files = list(logs.glob("*.log"))
         self.assertTrue(log_files)
         log_text = log_files[0].read_text(encoding="utf-8")
         self.assertNotIn(fake_secret, log_text)
+        self.assertIn("[REDACTED]", log_text)
+
+    def test_llm_transport_policy_has_zero_retries(self) -> None:
+        settings = load_settings(self.tmp_dir)
+        policy = build_llm_http_policy(settings)
+        self.assertEqual(policy.max_retries, 0)
+        self.assertFalse(policy.respect_retry_after)
+        self.assertEqual(policy.retry_on_statuses, frozenset())
+
+        client = HttpClient(policy=policy)
+        adapter = client._session.get_adapter("https://api.mistral.ai")
+        self.assertEqual(adapter.max_retries.total, 0)
+
+        gemini_opts = build_gemini_http_options()
+        self.assertEqual(gemini_opts.retry_options.attempts, 1)
 
 
 if __name__ == "__main__":

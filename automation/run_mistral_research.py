@@ -20,39 +20,59 @@ import re
 import shutil
 import sys
 import time
-from datetime import datetime, time as dt_time, timedelta, timezone
+from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlparse, urlunparse
 from zoneinfo import ZoneInfo
 
-import requests
-from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+
+AUTOMATION_DIR = Path(__file__).resolve().parent
+if str(AUTOMATION_DIR) not in sys.path:
+    sys.path.insert(0, str(AUTOMATION_DIR))
+
+from osint_agent import (  # noqa: E402
+    DEFAULT_GDELT_SEARCHES,
+    HttpClient,
+    ProjectSettings,
+    allocate_output_path,
+    build_llm_http_policy,
+    collect_gdelt_categories,
+    collect_gdelt_query,
+    compute_date_window,
+    configure_logging,
+    inspect_page_metadata,
+    load_env_secret,
+    load_settings,
+    normalize_url_for_comparison,
+    redact_text,
+    walk_jsonld,
+)
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-ROOT = Path(__file__).resolve().parents[1]
-AUTOMATION_DIR = ROOT / "automation"
-MISTRAL_INBOX_DIR = ROOT / "02_Raw_Data" / "Mistral_Inbox"
-PROMPT_FILE = ROOT / "00_Rules" / "free_tier_source_discovery_prompt.md"
-LOG_DIR = AUTOMATION_DIR / "logs"
-ENV_FILE = AUTOMATION_DIR / ".env"
+_BASE_SETTINGS = load_settings(AUTOMATION_DIR)
+ROOT = _BASE_SETTINGS.root_dir
+MISTRAL_INBOX_DIR = _BASE_SETTINGS.mistral_inbox_dir
+PROMPT_FILE = _BASE_SETTINGS.prompt_file
+LOG_DIR = _BASE_SETTINGS.log_dir
+ENV_FILE = _BASE_SETTINGS.env_file
 
-TZ = ZoneInfo("Europe/Istanbul")
-MISTRAL_ENDPOINT = "https://api.mistral.ai/v1/chat/completions"
-MODEL_DEFAULT = "mistral-small-latest"
-BATCH_SIZE_DEFAULT = 6
-MAX_TOKENS_DEFAULT = 4500
-MAX_TOTAL_COST_DEFAULT = 0.10
-GDELT_URL = "https://api.gdeltproject.org/api/v2/doc/doc"
-USER_AGENT = "Mozilla/5.0 (compatible; OSINTResearchStudent/1.0)"
+TZ = _BASE_SETTINGS.tz
+MISTRAL_ENDPOINT = _BASE_SETTINGS.mistral_endpoint
+MODEL_DEFAULT = _BASE_SETTINGS.mistral_model_default
+BATCH_SIZE_DEFAULT = _BASE_SETTINGS.mistral_batch_size_default
+MAX_TOKENS_DEFAULT = _BASE_SETTINGS.mistral_max_tokens_default
+MAX_TOTAL_COST_DEFAULT = _BASE_SETTINGS.mistral_max_total_cost_default
+GDELT_URL = _BASE_SETTINGS.gdelt_url
+USER_AGENT = _BASE_SETTINGS.user_agent
 
-MAX_PER_QUERY = 35
-MAX_UNIQUE_CANDIDATES = 90
-MAX_PAGES_TO_INSPECT = 60
-PAGE_TEXT_LIMIT = 1800
+MAX_PER_QUERY = _BASE_SETTINGS.gdelt_max_per_query
+MAX_UNIQUE_CANDIDATES = _BASE_SETTINGS.max_unique_candidates
+MAX_PAGES_TO_INSPECT = _BASE_SETTINGS.max_pages_to_inspect
+PAGE_TEXT_LIMIT = _BASE_SETTINGS.page_text_limit
 
 FACTUAL_CLAIM_VERIFICATION_DEFAULT = "Pending Antigravity primary inspection"
 
@@ -177,22 +197,33 @@ INACCESSIBLE_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 
-SEARCHES = [
-    ("Estonia", "(Estonia OR Eesti OR Estonian) (language OR education OR citizenship OR media OR minority OR parliament OR security OR defence OR defense OR election OR Russian)"),
-    ("Latvia", "(Latvia OR Latvian OR Latvija) (language OR education OR citizenship OR media OR minority OR parliament OR security OR defence OR defense OR election OR Russian)"),
-    ("Lithuania", "(Lithuania OR Lithuanian OR Lietuva) (parliament OR government OR defence OR defense OR security OR energy OR sanctions OR NATO OR Russia)"),
-    ("Russia", "(Russia OR Russian) (Estonia OR Latvia OR Lithuania OR Baltic) (policy OR security OR NATO OR language OR minority OR disinformation OR sanctions)"),
-    ("Ukraine", "(Ukraine OR Ukrainian) (Estonia OR Latvia OR Lithuania OR Baltic OR NATO) (war OR security OR defence OR defense OR assistance OR sanctions OR energy)"),
-    ("Regional actors", '("Baltic states" OR "Baltic region") (NATO OR EU OR Belarus OR Poland OR Nordic OR Sweden OR Finland OR infrastructure OR security)'),
-    ("De-Russification", '(derussification OR "de-Russification" OR "Russian language" OR Russification) (Estonia OR Latvia OR Lithuania)'),
-]
+SEARCHES = list(DEFAULT_GDELT_SEARCHES)
 
 
-def redact(text: str, secret: str) -> str:
+def _runtime_settings() -> ProjectSettings:
+    base = load_settings(AUTOMATION_DIR)
+    return replace(
+        base,
+        root_dir=ROOT,
+        automation_dir=AUTOMATION_DIR,
+        env_file=ENV_FILE,
+        prompt_file=PROMPT_FILE,
+        log_dir=LOG_DIR,
+        mistral_inbox_dir=MISTRAL_INBOX_DIR,
+        tz=TZ,
+        mistral_endpoint=MISTRAL_ENDPOINT,
+        gdelt_url=GDELT_URL,
+        user_agent=USER_AGENT,
+        gdelt_max_per_query=MAX_PER_QUERY,
+        max_unique_candidates=MAX_UNIQUE_CANDIDATES,
+        max_pages_to_inspect=MAX_PAGES_TO_INSPECT,
+        page_text_limit=PAGE_TEXT_LIMIT,
+    )
+
+
+def redact(text: str, secret: str = "") -> str:
     """Mask an API secret if it appears inside error diagnostics."""
-    if secret and secret in text:
-        return text.replace(secret, "[REDACTED]")
-    return text
+    return redact_text(text, [secret] if secret else ())
 
 
 def slugify_model(model: str) -> str:
@@ -204,43 +235,25 @@ def normalize_space(text: str) -> str:
 
 
 def normalize_url(url: str) -> str:
-    try:
-        parsed = urlparse(url.strip())
-        return urlunparse(
-            (parsed.scheme.lower(), parsed.netloc.lower(), parsed.path.rstrip("/"), "", "", "")
-        )
-    except Exception:
-        return url.strip()
+    return normalize_url_for_comparison(url)
 
 
-def setup_logging(mode_tag: str = "run") -> Path:
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_file = LOG_DIR / f"mistral_{mode_tag}_{datetime.now(TZ):%Y-%m-%d_%H-%M-%S}.log"
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s | %(levelname)s | %(message)s",
-        handlers=[
-            logging.FileHandler(log_file, encoding="utf-8"),
-            logging.StreamHandler(sys.stdout),
-        ],
-        force=True,
-    )
+def setup_logging(mode_tag: str = "run", secrets: tuple[str, ...] = ()) -> Path:
+    log_file, _redactor = configure_logging(LOG_DIR, f"mistral_{mode_tag}", TZ, secrets=secrets, force=True)
     return log_file
+
+
+def _register_log_secret(secret: str) -> None:
+    if not secret:
+        return
+    for flt in logging.getLogger().filters:
+        if hasattr(flt, "add_secret"):
+            flt.add_secret(secret)
 
 
 def output_path(prefix: str, run_date: str, suffix: str) -> Path:
     """Allocate a non-overwriting file path inside 02_Raw_Data/Mistral_Inbox."""
-    MISTRAL_INBOX_DIR.mkdir(parents=True, exist_ok=True)
-    path = MISTRAL_INBOX_DIR / f"{prefix}_{run_date}.{suffix}"
-    if not path.exists():
-        return path
-    stamp = datetime.now(TZ).strftime("%H-%M-%S")
-    candidate = MISTRAL_INBOX_DIR / f"{prefix}_{run_date}_rerun_{stamp}.{suffix}"
-    counter = 1
-    while candidate.exists():
-        candidate = MISTRAL_INBOX_DIR / f"{prefix}_{run_date}_rerun_{stamp}_{counter}.{suffix}"
-        counter += 1
-    return candidate
+    return allocate_output_path(MISTRAL_INBOX_DIR, prefix, run_date, suffix, tz=TZ)
 
 
 def allocate_batch_dir(prefix: str, run_date: str) -> Path:
@@ -255,137 +268,22 @@ def allocate_batch_dir(prefix: str, run_date: str) -> Path:
 
 
 def date_window() -> tuple[datetime, datetime, str, str]:
-    today = datetime.now(TZ).date()
-    start_day = today - timedelta(days=6)
-    start_local = datetime.combine(start_day, dt_time.min, tzinfo=TZ)
-    end_local = datetime.combine(today, dt_time.max, tzinfo=TZ)
-    return (
-        start_local.astimezone(timezone.utc),
-        end_local.astimezone(timezone.utc),
-        start_day.isoformat(),
-        today.isoformat(),
+    return compute_date_window(TZ)
+
+
+def gdelt_search(query: str, start_utc: datetime, end_utc: datetime, category: str):
+    return collect_gdelt_query(
+        query,
+        start_utc,
+        end_utc,
+        category,
+        settings=_runtime_settings(),
+        sleep_fn=lambda secs: time.sleep(secs),
     )
 
 
-def gdelt_search(query: str, start_utc: datetime, end_utc: datetime, category: str) -> list[dict[str, Any]]:
-    params = {
-        "query": query,
-        "mode": "ArtList",
-        "format": "json",
-        "maxrecords": str(MAX_PER_QUERY),
-        "sort": "DateDesc",
-        "startdatetime": start_utc.strftime("%Y%m%d%H%M%S"),
-        "enddatetime": end_utc.strftime("%Y%m%d%H%M%S"),
-    }
-    for attempt in range(3):
-        try:
-            resp = requests.get(GDELT_URL, params=params, headers={"User-Agent": USER_AGENT}, timeout=35)
-            resp.raise_for_status()
-            articles = resp.json().get("articles", [])
-            if not isinstance(articles, list):
-                return []
-            cleaned = []
-            for article in articles:
-                if not isinstance(article, dict) or not article.get("url"):
-                    continue
-                cleaned.append({
-                    "title": str(article.get("title") or "").strip(),
-                    "url": str(article.get("url") or "").strip(),
-                    "domain": str(article.get("domain") or urlparse(str(article.get("url"))).netloc).strip(),
-                    "language": str(article.get("language") or "Unknown").strip(),
-                    "source_country": str(article.get("sourcecountry") or "Unknown").strip(),
-                    "gdelt_seen_date": str(article.get("seendate") or "").strip(),
-                    "discovery_category": category,
-                })
-            return cleaned
-        except (requests.RequestException, ValueError) as exc:
-            if attempt == 2:
-                logging.warning("GDELT sorgusu basarisiz (%s): %s", category, exc)
-                return []
-            time.sleep(2**attempt)
-    return []
-
-
-def walk_jsonld(obj: Any, found: dict[str, Any]) -> None:
-    if isinstance(obj, dict):
-        for key in ("datePublished", "dateCreated", "headline", "name", "articleBody"):
-            if key in obj and key not in found and isinstance(obj[key], (str, int, float)):
-                found[key] = obj[key]
-        publisher = obj.get("publisher")
-        if isinstance(publisher, dict) and "publisher" not in found:
-            found["publisher"] = publisher.get("name")
-        for value in obj.values():
-            walk_jsonld(value, found)
-    elif isinstance(obj, list):
-        for item in obj:
-            walk_jsonld(item, found)
-
-
 def inspect_page(candidate: dict[str, Any]) -> dict[str, Any]:
-    result = dict(candidate)
-    result.update({
-        "page_access_status": "Not accessible",
-        "page_title": "",
-        "publisher_from_page": "",
-        "publication_date_from_page": "",
-        "page_text_excerpt": "",
-        "automated_check_note": "Not independently verified; Antigravity must inspect the original page.",
-    })
-    try:
-        resp = requests.get(candidate["url"], headers={"User-Agent": USER_AGENT}, timeout=18, allow_redirects=True)
-        result["final_url"] = resp.url
-        result["http_status"] = resp.status_code
-        if resp.status_code >= 400:
-            result["page_access_status"] = f"HTTP {resp.status_code}; content not inspected"
-            return result
-        ctype = resp.headers.get("Content-Type", "")
-        if "html" not in ctype.lower() and not resp.text.lstrip().startswith("<"):
-            result["page_access_status"] = f"Accessible, non-HTML content ({ctype or 'unknown type'})"
-            return result
-        soup = BeautifulSoup(resp.text, "html.parser")
-        title_tag = soup.find("meta", attrs={"property": "og:title"}) or soup.find("meta", attrs={"name": "twitter:title"})
-        page_title = (title_tag.get("content", "") if title_tag else "") or (soup.title.get_text(" ", strip=True) if soup.title else "")
-        site_tag = soup.find("meta", attrs={"property": "og:site_name"})
-        publisher = site_tag.get("content", "") if site_tag else ""
-        pub_date = ""
-        for attrs in (
-            {"property": "article:published_time"},
-            {"name": "datePublished"},
-            {"name": "pubdate"},
-            {"name": "date"},
-            {"property": "og:updated_time"},
-        ):
-            tag = soup.find("meta", attrs=attrs)
-            if tag and tag.get("content"):
-                pub_date = tag.get("content", "").strip()
-                break
-        jsonld_found: dict[str, Any] = {}
-        for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
-            try:
-                walk_jsonld(json.loads(script.string or script.get_text()), jsonld_found)
-            except (json.JSONDecodeError, TypeError):
-                continue
-        pub_date = pub_date or str(jsonld_found.get("datePublished") or jsonld_found.get("dateCreated") or "")
-        publisher = publisher or str(jsonld_found.get("publisher") or "")
-        page_title = page_title or str(jsonld_found.get("headline") or "")
-        for tag in soup(["script", "style", "noscript", "svg", "nav", "footer", "header", "form"]):
-            tag.decompose()
-        article = soup.find("article") or soup.find("main") or soup.body or soup
-        text = normalize_space(article.get_text(" ", strip=True))
-        result.update({
-            "page_access_status": "HTTP 200; HTML fetched (automated inspection only)",
-            "page_title": page_title[:500],
-            "publisher_from_page": publisher[:250],
-            "publication_date_from_page": pub_date[:120],
-            "page_text_excerpt": text[:PAGE_TEXT_LIMIT],
-        })
-        return result
-    except requests.RequestException as exc:
-        result["page_access_status"] = f"Request failed: {type(exc).__name__}"
-        return result
-    except Exception as exc:
-        result["page_access_status"] = f"Page parsing issue: {type(exc).__name__}"
-        return result
+    return inspect_page_metadata(candidate, settings=_runtime_settings())
 
 
 def select_stratified_sample(candidates: list[dict[str, Any]], sample_size: int) -> list[dict[str, Any]]:
@@ -1520,6 +1418,7 @@ def run_mistral_completion(
     structured: bool,
 ) -> tuple[int, dict[str, Any], str]:
     """Send exactly ONE Mistral chat completion request (zero automatic retries)."""
+    client = HttpClient(policy=build_llm_http_policy(_runtime_settings()), secrets=[api_key])
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -1533,18 +1432,15 @@ def run_mistral_completion(
     }
     if structured:
         payload["response_format"] = {"type": "json_object"}
+    res = client.request("POST", MISTRAL_ENDPOINT, headers=headers, json_body=payload)
+    if res.status_code is None:
+        return 0, {}, redact(res.error, api_key)
+    if res.status_code >= 400:
+        return res.status_code, {}, redact(res.text[:800].replace("\n", " "), api_key)
     try:
-        resp = requests.post(MISTRAL_ENDPOINT, headers=headers, json=payload, timeout=120)
-    except requests.RequestException as exc:
-        return 0, {}, redact(f"{type(exc).__name__}: {exc}", api_key)
-
-    if resp.status_code != 200:
-        return resp.status_code, {}, redact(resp.text[:800].replace("\n", " "), api_key)
-
-    try:
-        return resp.status_code, resp.json(), ""
+        return res.status_code, json.loads(res.text), ""
     except ValueError as exc:
-        return resp.status_code, {}, f"Invalid JSON response: {exc}"
+        return res.status_code, {}, f"Invalid JSON response: {exc}"
 
 
 def load_candidates_from_json(json_path: Path) -> tuple[str, str, str, list[dict[str, Any]], int]:
@@ -2357,10 +2253,16 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    if not PROMPT_FILE.exists():
-        print(f"Prompt dosyasi bulunamadi: {PROMPT_FILE}", file=sys.stderr)
+    cfg = _runtime_settings()
+    prompt_path = cfg.prompt_file
+    if args.self_test and not prompt_path.exists():
+        fallback_prompt = AUTOMATION_DIR / "tests" / "fixtures" / "sanitized_prompt.md"
+        if fallback_prompt.exists():
+            prompt_path = fallback_prompt
+    if not prompt_path.exists():
+        print(f"Prompt dosyasi bulunamadi: {prompt_path}", file=sys.stderr)
         return 2
-    template = PROMPT_FILE.read_text(encoding="utf-8")
+    template = prompt_path.read_text(encoding="utf-8")
 
     if args.self_test:
         return run_self_test(template)
@@ -2380,16 +2282,17 @@ def main() -> int:
             return 2
         start_utc, end_utc, start_date, end_date = date_window()
         run_date = end_date
-        collected: dict[str, dict[str, Any]] = {}
-        for category, query in SEARCHES:
-            found = gdelt_search(query, start_utc, end_utc, category)
-            logging.info("%s sorgusu: %d aday", category, len(found))
-            for item in found:
-                key = normalize_url(item["url"])
-                if key and key not in collected:
-                    collected[key] = item
-            time.sleep(0.8)
-        all_candidates = list(collected.values())[:MAX_UNIQUE_CANDIDATES]
+        collection = collect_gdelt_categories(
+            SEARCHES,
+            start_utc,
+            end_utc,
+            settings=cfg,
+            sleep_fn=lambda secs: time.sleep(secs),
+            query_fn=gdelt_search,
+        )
+        for diag in collection.diagnostics:
+            logging.info("%s sorgusu: %d aday (%s)", diag.category, diag.returned_count, diag.status)
+        all_candidates = collection.candidates
         inspected: list[dict[str, Any]] = []
         for idx, item in enumerate(all_candidates[:MAX_PAGES_TO_INSPECT], start=1):
             inspected.append(inspect_page(item))
@@ -2504,8 +2407,9 @@ def main() -> int:
         return exit_code
 
     # Live Mistral API execution requires key and refuses silent defaults
-    load_dotenv(ENV_FILE)
-    api_key = os.getenv("MISTRAL_API_KEY", "").strip()
+    api_key = load_env_secret("MISTRAL_API_KEY", env_file=ENV_FILE, load_dotenv_fn=load_dotenv)
+    if api_key:
+        _register_log_secret(api_key)
     if not api_key:
         logging.error("MISTRAL_API_KEY bulunamadi. automation/.env dosyasini kontrol edin.")
         return 2
