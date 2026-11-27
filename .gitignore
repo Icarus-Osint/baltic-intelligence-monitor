@@ -1,0 +1,35 @@
+# Default-deny policy: ignore everything unless explicitly allowlisted below
+*
+
+# Approved non-sensitive automation code, config templates, and modular package paths
+!.gitignore
+!automation/
+!automation/.gitignore
+!automation/.env.example
+!automation/requirements.txt
+!automation/run_gemini_research.py
+!automation/run_mistral_research.py
+!automation/test_mistral_connection.py
+!automation/setup.bat
+!automation/run_now.bat
+!automation/install_weekly_task.ps1
+!automation/remove_weekly_task.ps1
+!automation/tests/
+!automation/tests/*.py
+!automation/config/
+!automation/config/*.json
+!automation/osint_agent/
+!automation/osint_agent/*/
+!automation/osint_agent/*/*/
+!automation/osint_agent/**/*.py
+
+# Defense-in-depth re-ignores (never track secrets, caches, logs, venv, or local-path docs)
+**/.env
+**/*.env
+!automation/.env.example
+**/__pycache__/
+**/*.py[cod]
+**/*.log
+automation/.venv/
+automation/logs/
+automation/README_TR.md
