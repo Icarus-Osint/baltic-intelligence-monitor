@@ -87,6 +87,20 @@ class PublicationHygieneTests(OfflineTestCase):
 
     def test_offline_ci_gemini_absence_check_handles_all_three_cases(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "offline-ci.yml").read_text(encoding="utf-8")
+        # Ensure all continuation lines inside the run: | block keep YAML block indentation (>=10 spaces).
+        in_env_run = False
+        lines = workflow.splitlines()
+        for idx, line in enumerate(lines):
+            if "Verify clean offline environment" in line:
+                for sub in lines[idx + 1 :]:
+                    if sub.strip().startswith("- name:"):
+                        break
+                    if sub.strip() == "run: |":
+                        in_env_run = True
+                        continue
+                    if in_env_run and sub.strip():
+                        self.assertGreaterEqual(len(sub) - len(sub.lstrip(" ")), 10, f"Bad YAML indent: {sub!r}")
+                break
         m = re.search(r'python -B -c "(import importlib\.util, sys.*?)"\n', workflow, re.DOTALL)
         self.assertIsNotNone(m, "Could not locate Gemini SDK check snippet in offline-ci.yml")
         ci_snippet = m.group(1)
