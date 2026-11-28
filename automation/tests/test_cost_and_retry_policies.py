@@ -14,7 +14,7 @@ import run_mistral_research as rm
 import test_mistral_connection as tmc
 from osint_agent.http_client import HttpClient, build_gemini_http_options, build_llm_http_policy
 from osint_agent.config import load_settings
-from tests.helpers import DISCOVERY_PROMPT_MD, GDELT_2026_11_22, OfflineTestCase
+from tests.helpers import DISCOVERY_PROMPT_MD, GDELT_2026_11_22, OfflineTestCase, ensure_genai_types_importable
 
 
 class CostAndRetryPolicyTests(OfflineTestCase):
@@ -158,8 +158,9 @@ class CostAndRetryPolicyTests(OfflineTestCase):
         adapter = client._session.get_adapter("https://api.mistral.ai")
         self.assertEqual(adapter.max_retries.total, 0)
 
-        gemini_opts = build_gemini_http_options()
-        self.assertEqual(gemini_opts.retry_options.attempts, 1)
+        with ensure_genai_types_importable():
+            gemini_opts = build_gemini_http_options()
+            self.assertEqual(gemini_opts.retry_options.attempts, 1)
 
 
 if __name__ == "__main__":

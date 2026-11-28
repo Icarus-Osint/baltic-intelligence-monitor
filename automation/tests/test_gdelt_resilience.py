@@ -25,7 +25,7 @@ from osint_agent.http_client import (
     build_llm_http_policy,
     parse_retry_after_seconds,
 )
-from tests.helpers import OfflineTestCase
+from tests.helpers import OfflineTestCase, ensure_genai_types_importable
 
 
 class GdeltResilienceTests(OfflineTestCase):
@@ -206,7 +206,8 @@ class GdeltResilienceTests(OfflineTestCase):
             client.request("GET", "https://api.gdeltproject.org")
         self.assertEqual(mr.call_args.kwargs.get("timeout"), 21.5)
         self.assertEqual(build_llm_http_policy(settings).max_retries, 0)
-        self.assertEqual(build_gemini_http_options(90_000).retry_options.attempts, 1)
+        with ensure_genai_types_importable():
+            self.assertEqual(build_gemini_http_options(90_000).retry_options.attempts, 1)
 
 
 if __name__ == "__main__":

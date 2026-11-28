@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import socket
@@ -74,6 +75,27 @@ def build_stub_genai_module() -> SimpleNamespace:
         Client=mock.MagicMock(),
         types=build_stub_genai_types(),
     )
+
+
+@contextlib.contextmanager
+def ensure_genai_types_importable():
+    """Temporarily provide stub google.genai.types when optional Gemini SDK is not installed."""
+    try:
+        import google.genai.types  # noqa: F401
+    except ImportError:
+        stub_genai = build_stub_genai_module()
+        stub_google = SimpleNamespace(genai=stub_genai)
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "google": stub_google,
+                "google.genai": stub_genai,
+                "google.genai.types": stub_genai.types,
+            },
+        ):
+            yield
+        return
+    yield
 
 
 def _clear_root_loggers() -> None:
