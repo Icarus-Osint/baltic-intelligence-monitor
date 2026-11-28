@@ -143,6 +143,9 @@ automation\.venv\Scripts\python.exe -B automation\collect_osint_sources.py --enr
 
 ### Offline Verification, Dry-Run & Replay Commands (Zero Live API Cost)
 ```powershell
+# Print canonical Mistral-only operational production profile (0 API calls)
+automation\.venv\Scripts\python.exe -B automation\run_mistral_research.py --print-production-profile
+
 # Adversarial offline self-test of all validation, accounting, cost & retry safeguards
 automation\.venv\Scripts\python.exe -B automation\run_mistral_research.py --self-test
 
@@ -197,15 +200,17 @@ automation\.venv\Scripts\python.exe -B automation\validate_osint_csv.py `
 
 ---
 
-## 6. Cost Controls & Execution Clarity
+## 6. Cost Controls, Weekly Budget Ledger & Execution Clarity
 
 - **Execution Modes:** Outputs clearly record `execution_mode` (`collection_only`, `offline_dry_run`, `offline_replay`, `offline_self_test`, `live_structured_llm`).
 - **Strict Pricing Rule:** `config/pricing.json` only stores verified list rates. If a model's pricing is absent, `estimated_cost_usd` is recorded as `None` (`unknown`) — **never `$0.0`**.
 - **Strict Budget Gate:** Structured runs without verified pricing exit with code `5` before batch 1 unless `--allow-unknown-pricing` is explicitly passed.
+- **Persistent Weekly Budget Ledger & Execution Lock (`budget_ledger.py`):** Live Mistral runs store write-ahead conservative batch reservations, finalized usage calculations, duplicate-batch SHA-256 fingerprints, and an exclusive `paid_execution.lock` outside Git and private research outputs (`OSINT_BUDGET_STATE_DIR` or `%LOCALAPPDATA%\OSINT-Research\runtime_budget`). This prevents concurrent manual/scheduled paid runs, blocks automatic duplicate batch resubmissions, counts interrupted/uncertain requests conservatively against the weekly `$0.10` ceiling, and fails safely (exit `5`) if ledger state is corrupt or inconsistent.
+- **Calculated Usage vs Official Billing Disclaimer:** Token-based costs (`pricing.json`) and dry-run ceiling checks are local heuristic calculations from published list rates; they **do NOT guarantee official provider billing invoices**. Maintain a provider-side spend limit in Mistral Console as an external backstop.
+- **Helper Script Safety (`run_now.bat` & `install_weekly_task.ps1`):** `run_now.bat` defaults to offline `--dry-run` (`--self-test` fallback) and requires typing exact `EVET-MISTRAL` for live paid runs. `install_weekly_task.ps1` defaults to preview-only mode, registers `OSINT Mistral Weekly Research` initially `Disabled`, refuses enabling while `OSINT Gemini Weekly Research` is active or `StartBoundary` is in the past, and never triggers an immediate paid run.
 - **Critical Warning (`--allow-unknown-pricing`):** Passing `--allow-unknown-pricing` **does NOT guarantee free-tier usage**. Standard provider billing rates, rate limits, and quota tiers still apply to your API key.
-- **Missing Token Usage:** If an API response omits token counts, `token_usage_available` is `False` and usage stays `None` (`unknown`), never coerced to `0`.
-- **Legacy Gemini Scheduled Mode Limitations:** The legacy `run_gemini_research.py` Markdown mode uses a single unstructured prompt without `pricing.json` token-cost ceilings or JSON provenance locking; it preserves the original scheduled workflow and writes Markdown after GDELT checkpointing succeeds.
-- **Exit Codes:** `0` = success/QA pass | `1` = CSV/QA failure | `2` = missing config/file/API key | `3` = zero GDELT candidates | `4` = checkpoint write or single-attempt API error | `5` = cost ceiling or unpriced model block | `6` = critical provenance failure halt (`--stop-on-critical-provenance`).
+- **Legacy Gemini Scheduled Mode Limitations:** The legacy `run_gemini_research.py` Markdown mode uses a single unstructured prompt without `pricing.json` token-cost ceilings or JSON provenance locking; it remains preserved solely for archival compatibility (`OSINT Gemini Weekly Research` is `Disabled`).
+- **Exit Codes:** `0` = success/QA pass | `1` = CSV/QA failure | `2` = missing config/file/API key | `3` = zero GDELT candidates | `4` = checkpoint write or single-attempt API error | `5` = cost/weekly budget ceiling, execution lock, or duplicate-batch block | `6` = critical provenance failure halt (`--stop-on-critical-provenance`).
 
 ---
 
@@ -223,7 +228,7 @@ Non-developer analysts update external JSON configs under `automation/config/` (
 - **Missing optional Gemini SDK:** `Mistral`, `collect_osint_sources.py`, and `validate_osint_csv.py` run cleanly using `requirements-core.txt`. To enable Gemini, run `pip install -r automation/requirements-gemini.txt`.
 - **GDELT HTTP 429 / Long `Retry-After`:** The collector does not shorten waits exceeding `max_retry_after_sec`; remaining categories sharing that rate-limited endpoint defer immediately (`attempts=0`) and are transparently documented in `coverage_gaps`. Wait out the server cooldown before retrying.
 - **Rerun File Collisions:** Output allocators automatically append `_rerun_HH-MM-SS` so historical research files are never overwritten; all JSON, Markdown, and CSV writes are atomic (`temp file -> fsync -> os.replace`).
-- **Rollback Procedure:** Keep a timestamped zip + SHA-256 checksum backup outside version control before deploying config/code changes, or check out the known-good commit tag via local Git (`git switch main`).
+- **Rollback Procedure (Non-Destructive):** Keep a timestamped zip + SHA-256 checksum backup outside version control before deploying config/code changes. To roll back safely, **never** use `git reset --hard` or `git clean` in the research workspace and **keep `OSINT Gemini Weekly Research` Disabled** (billing unresolved). Instead, disable `OSINT Mistral Weekly Research`, verify zero active Python automation processes, run an audited `git revert -m 1 <merge_commit_sha>` on `main` (or restore only verified tracked code files from the backup ZIP), and preserve all research data, `.env`, `logs/`, and runtime budget ledger records.
 
 ---
 

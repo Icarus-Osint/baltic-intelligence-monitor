@@ -1,6 +1,6 @@
 # Deployment & Controlled Live Acceptance Plan (Mistral-Only Production Architecture — Planning Only)
 
-> **Status:** Phase 5D Mistral-only production preparation plan inside the isolated development worktree (`refactor/modular-osint-architecture`). **Zero Git merges into `main`, zero scheduled-task modifications, and zero paid API calls during Phase 5D.** Gemini API usage is discontinued for operational news automation due to unresolved Google API billing issues; the standalone Gemini adapter, historical Phase 5C `PARTIAL PASS` artifacts, documentation, and offline tests remain preserved without automatic fallback.
+> **Status (Phase 6 / 6.1):** Mistral-only operational production cutover is **complete on local `main`**. `OSINT Gemini Weekly Research` is **Disabled** (unresolved Google API billing issues), `OSINT Mistral Weekly Research` is **Ready** for Saturdays `09:00` local time, and Phase 6.1 adds a persistent out-of-repo weekly spending ledger, exclusive execution lock, safe helper scripts, safe rollback procedures, and offline GitHub Actions CI. **Gemini must stay Disabled even during rollback.**
 
 ---
 
@@ -129,8 +129,19 @@ Run stages sequentially with explicit stop-gates and **pre-approved micro-budget
 - `accounting_check_passed == False` or Stage 1 outputs contain `"Verified"`.
 - Windows Scheduled Task fails due to missing dependencies or incompatible CLI arguments.
 
-### Recovery Procedure
-1. Disable or pause scheduled task if actively failing (`Disable-ScheduledTask -TaskName "OSINT Gemini Weekly Research"`).
-2. Restore baseline code cleanly in Git (`git checkout fce5216d0d989ea7b926c0031005e9f30bbf017a` or revert merge commit on `main`) or extract verified files from `<LOCAL_BACKUP_ROOT>/automation_pre_deploy_*.zip` after confirming SHA-256 checksums.
-3. Re-run `python -B automation/run_mistral_research.py --self-test` and inspect `automation/.venv` imports to confirm healthy recovery.
-4. Preserve failed `logs/` and `batches_*` outputs for offline post-mortem debugging without triggering additional paid API retries.
+### Recovery Procedure (Non-Destructive — Preserves Research Workspace)
+> **CRITICAL:** **NEVER** run `git reset --hard` or `git clean` inside the research workspace (`OSINT-Research`). **NEVER** re-enable `OSINT Gemini Weekly Research` during rollback because Google API billing issues remain unresolved. Preserve all research directories (`00_Rules/`, `01_Sources/`, `02_Raw_Data/`, `03_Academic_Literature/`, `05_Analysis/`), `automation/.env`, `logs/`, `batches_*`, and the out-of-repo runtime budget ledger.
+
+1. Immediately disable the active scheduled task without reactivating Gemini:
+   ```powershell
+   Disable-ScheduledTask -TaskName "OSINT Mistral Weekly Research"
+   Get-ScheduledTask -TaskName "OSINT Gemini Weekly Research", "OSINT Mistral Weekly Research" | Select-Object TaskName, State
+   ```
+   Confirm `OSINT Gemini Weekly Research` remains `Disabled` and verify zero active Python automation processes (`Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'"`).
+2. Inspect and revert ONLY the offending merge commit safely (history-preserving, non-destructive):
+   ```powershell
+   git -C "<PROJECT_ROOT>" revert -m 1 <merge_commit_sha>
+   ```
+   Or restore ONLY tracked code files from the verified timestamped ZIP backup outside OneDrive after checking `SHA256SUMS.txt`.
+3. Re-run offline verification (`python -B automation/run_mistral_research.py --self-test` and `unittest discover`) with network blocked to confirm healthy recovery.
+4. Preserve failed `logs/`, `batches_*`, and `%LOCALAPPDATA%\OSINT-Research\runtime_budget\weekly_budget_ledger.json` for post-mortem audit without triggering additional paid API retries.

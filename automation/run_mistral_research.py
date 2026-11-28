@@ -29,18 +29,24 @@ if str(AUTOMATION_DIR) not in sys.path:
 from osint_agent import (  # noqa: E402
     CandidateRecord,
     ConfigValidationError,
+    ExecutionLockError,
+    PaidExecutionLock,
     ProjectSettings,
+    WeeklyBudgetLedger,
     allocate_output_path,
     assign_candidate_ids,
+    build_mistral_production_profile,
     collect_gdelt_categories,
     collect_gdelt_query,
     compute_date_window,
     configure_logging,
     inspect_page_metadata,
     load_env_secret,
+    load_pricing_config,
     load_settings,
     normalize_url_for_comparison,
     redact_text,
+    resolve_budget_state_dir,
     validate_all_configs,
     walk_jsonld,
 )
@@ -379,12 +385,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--replay-json", type=Path, help="Replay a saved Mistral structured JSON locally with zero API calls")
     parser.add_argument("--dry-run", action="store_true", help="Compute batch layout and worst-case cost ceiling locally with zero API calls")
     parser.add_argument("--stop-on-critical-provenance", action="store_true", help="Halt remaining batches immediately if malformed JSON or URL provenance failure occurs")
+    parser.add_argument("--print-production-profile", action="store_true", help="Print canonical Mistral-only operational production profile JSON and exit 0 (0 API calls)")
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
     cfg = _runtime_settings()
+    if args.print_production_profile:
+        try:
+            pricing_cfg = load_pricing_config(cfg.config_dir)
+        except ConfigValidationError as exc:
+            print(f"Yapilandirma dogrulama hatasi: {exc}", file=sys.stderr)
+            return 2
+        profile = build_mistral_production_profile(cfg, pricing_cfg.default_max_total_cost_usd)
+        print(json.dumps(profile, ensure_ascii=False, indent=2))
+        return 0
     prompt_path = cfg.prompt_file
     if args.self_test and not prompt_path.exists():
         fallback_prompt = AUTOMATION_DIR / "tests" / "fixtures" / "sanitized_prompt.md"
@@ -500,6 +516,7 @@ def main() -> int:
     scope_tag = "sample" if is_sample else "full"
 
     if args.dry_run:
+        read_only_ledger = WeeklyBudgetLedger(resolve_budget_state_dir(cfg), TZ)
         plan = build_dry_run_plan(
             template=template,
             selected=selected,
@@ -514,6 +531,7 @@ def main() -> int:
             provider_name="mistral",
             pricing_map=pricing_map,
             allow_unknown_pricing=args.allow_unknown_pricing,
+            budget_ledger=read_only_ledger,
         )
         dryrun_out = output_path(f"{model_slug}_{scope_tag}_dryrun", run_date, "json")
         write_json_atomic(dryrun_out, plan)
@@ -577,108 +595,158 @@ def main() -> int:
         return 2
 
     prefix_base = f"{model_slug}_{scope_tag}"
-    if args.structured:
-        batch_dir = allocate_batch_dir(prefix_base, run_date)
-
-        def live_completion(messages: list[dict[str, str]], _b_idx: int, _b_cands: list[dict[str, Any]]) -> tuple[int, dict[str, Any], str]:
-            return run_mistral_completion(api_key, model, messages, max_tokens=args.max_tokens, structured=True)
-
-        consolidated, audit, exit_code = _pipeline_execute_structured(
-            template=template,
-            selected=selected,
-            start_date=start_date,
-            end_date=end_date,
-            run_date=run_date,
-            model=model,
-            batch_size=args.batch_size,
-            max_tokens=args.max_tokens,
-            max_total_cost=max_total_cost,
-            batch_dir=batch_dir,
-            completion_fn=live_completion,
-            mode_label="Structured Safeguarded Batched Run",
-            input_label=input_label,
-            total_pool_count=total_pool_count,
-            is_sample=is_sample,
-            stop_on_critical_provenance=args.stop_on_critical_provenance,
-            provider_name="mistral",
-            pricing_map=pricing_map,
-            allow_unknown_pricing=args.allow_unknown_pricing,
-            coverage_gaps=coverage_gaps,
-            guardrails=guardrails_cfg,
-            schema_version="mistral_osint_v3_candidate_id",
-        )
-        if exit_code == 4 and consolidated["meta"]["halt_reason"].startswith("batch_1_connection_error_http_0"):
-            shutil.rmtree(batch_dir, ignore_errors=True)
-            logging.error("Ilk partide ag/baglanti hatasi (HTTP 0); bos cikti olusturulmadan durduruldu.")
-            return 4
-        out_json = output_path(f"{prefix_base}_structured", run_date, "json")
-        out_audit = output_path(f"{prefix_base}_audit", run_date, "json")
-        out_md = output_path(f"{prefix_base}_raw", run_date, "md")
-        consolidated["meta"]["structured_json_file"] = str(out_json)
-        consolidated["meta"]["audit_file"] = str(out_audit)
-        consolidated["meta"]["report_file"] = str(out_md)
-        write_json_atomic(out_json, consolidated)
-        write_json_atomic(out_audit, audit)
-        write_text_atomic(out_md, render_consolidated_markdown(consolidated, audit))
-        logging.info(
-            "RUN_COMPLETE: accounting=%s validated=%d rejected=%d unprocessed=%d cost=%s files=(%s, %s, %s)",
-            consolidated["accounting"]["accounting_check_passed"],
-            consolidated["accounting"]["validated_count"],
-            consolidated["accounting"]["rejected_or_incomplete_count"],
-            consolidated["accounting"]["unprocessed_count"],
-            consolidated["meta"]["estimated_cost_usd"],
-            out_json,
-            out_audit,
-            out_md,
-        )
-        return exit_code
-
-    prompt = build_model_prompt(template, selected, start_date, end_date, run_date, is_sample=is_sample)
-    messages = [{"role": "user", "content": prompt}]
-    _, worst_est = estimate_worst_case_cost_usd(model, messages, args.max_tokens)
-    if worst_est is None and not args.allow_unknown_pricing:
-        logging.error("Model fiyatlandirmasi bilinmiyor (%s). Katı butce politikasi geregi istek gonderilmedi.", model)
-        return 5
-    if worst_est is not None and worst_est > max_total_cost:
-        logging.error("Tahmini ust maliyet ($%s) siniri ($%s) asiyor. Istek gonderilmedi.", worst_est, max_total_cost)
-        return 5
-
-    provider = MistralProvider(
-        api_key=api_key,
-        settings=cfg,
-        endpoint=MISTRAL_ENDPOINT,
-        pricing_map=pricing_map,
-        allow_env_lookup=False,
+    budget_state_dir = resolve_budget_state_dir(cfg)
+    weekly_budget_cap = min(float(pricing_cfg.default_max_total_cost_usd), float(max_total_cost))
+    exec_source = "scheduled_or_live_gdelt" if args.live_gdelt else "cli_input_json"
+    budget_ledger = WeeklyBudgetLedger(budget_state_dir, TZ)
+    exec_lock = PaidExecutionLock(
+        budget_state_dir,
+        provider="mistral",
+        model=model,
+        tz=TZ,
+        execution_source=exec_source,
     )
-    resp = provider.complete(
-        ProviderRequest(
+    try:
+        exec_lock.acquire()
+    except ExecutionLockError as exc:
+        logging.error("Es zamanli ucretli calistirma kilidi engellendi (Mistral cagrilmadi): %s", exc)
+        return 5
+
+    try:
+        if args.structured:
+            batch_dir = allocate_batch_dir(prefix_base, run_date)
+
+            def live_completion(messages: list[dict[str, str]], _b_idx: int, _b_cands: list[dict[str, Any]]) -> tuple[int, dict[str, Any], str]:
+                return run_mistral_completion(api_key, model, messages, max_tokens=args.max_tokens, structured=True)
+
+            consolidated, audit, exit_code = _pipeline_execute_structured(
+                template=template,
+                selected=selected,
+                start_date=start_date,
+                end_date=end_date,
+                run_date=run_date,
+                model=model,
+                batch_size=args.batch_size,
+                max_tokens=args.max_tokens,
+                max_total_cost=max_total_cost,
+                batch_dir=batch_dir,
+                completion_fn=live_completion,
+                mode_label="Structured Safeguarded Batched Run",
+                input_label=input_label,
+                total_pool_count=total_pool_count,
+                is_sample=is_sample,
+                stop_on_critical_provenance=args.stop_on_critical_provenance,
+                provider_name="mistral",
+                pricing_map=pricing_map,
+                allow_unknown_pricing=args.allow_unknown_pricing,
+                coverage_gaps=coverage_gaps,
+                guardrails=guardrails_cfg,
+                schema_version="mistral_osint_v3_candidate_id",
+                budget_ledger=budget_ledger,
+                weekly_budget_cap_usd=weekly_budget_cap,
+                run_id=exec_lock.run_id,
+            )
+            if exit_code == 4 and consolidated["meta"]["halt_reason"].startswith("batch_1_connection_error_http_0"):
+                shutil.rmtree(batch_dir, ignore_errors=True)
+                logging.error("Ilk partide ag/baglanti hatasi (HTTP 0); bos cikti olusturulmadan durduruldu.")
+                return 4
+            out_json = output_path(f"{prefix_base}_structured", run_date, "json")
+            out_audit = output_path(f"{prefix_base}_audit", run_date, "json")
+            out_md = output_path(f"{prefix_base}_raw", run_date, "md")
+            consolidated["meta"]["structured_json_file"] = str(out_json)
+            consolidated["meta"]["audit_file"] = str(out_audit)
+            consolidated["meta"]["report_file"] = str(out_md)
+            write_json_atomic(out_json, consolidated)
+            write_json_atomic(out_audit, audit)
+            write_text_atomic(out_md, render_consolidated_markdown(consolidated, audit))
+            logging.info(
+                "RUN_COMPLETE: accounting=%s validated=%d rejected=%d unprocessed=%d cost=%s files=(%s, %s, %s)",
+                consolidated["accounting"]["accounting_check_passed"],
+                consolidated["accounting"]["validated_count"],
+                consolidated["accounting"]["rejected_or_incomplete_count"],
+                consolidated["accounting"]["unprocessed_count"],
+                consolidated["meta"]["estimated_cost_usd"],
+                out_json,
+                out_audit,
+                out_md,
+            )
+            return exit_code
+
+        prompt = build_model_prompt(template, selected, start_date, end_date, run_date, is_sample=is_sample)
+        messages = [{"role": "user", "content": prompt}]
+        _, worst_est = estimate_worst_case_cost_usd(model, messages, args.max_tokens)
+        if worst_est is None and not args.allow_unknown_pricing:
+            logging.error("Model fiyatlandirmasi bilinmiyor (%s). Katı butce politikasi geregi istek gonderilmedi.", model)
+            return 5
+        if worst_est is not None and worst_est > max_total_cost:
+            logging.error("Tahmini ust maliyet ($%s) siniri ($%s) asiyor. Istek gonderilmedi.", worst_est, max_total_cost)
+            return 5
+
+        ledger_entry_id, ledger_halt = budget_ledger.check_and_reserve_batch(
+            provider="mistral",
             model=model,
-            messages=messages,
             max_tokens=args.max_tokens,
             structured=False,
+            candidates=selected,
+            batch_index=1,
+            batch_worst_cost=worst_est,
+            weekly_cap_usd=weekly_budget_cap,
+            allow_unknown_pricing=args.allow_unknown_pricing,
+            run_id=exec_lock.run_id,
         )
-    )
-    if not resp.ok:
-        logging.error("Mistral API cagrisi basarisiz (otomatik yeniden deneme YOK): HTTP %s | %s", resp.http_status or 0, resp.error)
-        return 4
-    _, unmatched = audit_urls(resp.raw_text, selected)
-    report_out = output_path(f"{prefix_base}_raw", run_date, "md")
-    md_text = render_mistral_legacy_markdown(
-        resp.raw_text,
-        run_date=run_date,
-        requested_model=model,
-        actual_model=resp.actual_model or model,
-        finish_reason=resp.finish_reason,
-        prompt_tokens=resp.prompt_tokens,
-        completion_tokens=resp.completion_tokens,
-        total_tokens=resp.total_tokens,
-        estimated_cost_usd=resp.estimated_cost_usd,
-        unmatched_urls=unmatched,
-        is_sample=is_sample,
-    )
-    write_text_atomic(report_out, md_text)
-    logging.info("HTTP_STATUS: %s | TOKENS: total=%s | REPORT: %s", resp.http_status, resp.total_tokens, report_out)
-    return 0
+        if ledger_halt:
+            logging.error("Haftalik butce/tekrar gonderim korumasi devrede (%s). Istek gonderilmedi.", ledger_halt)
+            return 5
+
+        provider = MistralProvider(
+            api_key=api_key,
+            settings=cfg,
+            endpoint=MISTRAL_ENDPOINT,
+            pricing_map=pricing_map,
+            allow_env_lookup=False,
+        )
+        try:
+            resp = provider.complete(
+                ProviderRequest(
+                    model=model,
+                    messages=messages,
+                    max_tokens=args.max_tokens,
+                    structured=False,
+                )
+            )
+        except Exception as exc:
+            if ledger_entry_id is not None:
+                budget_ledger.finalize_batch_entry(
+                    ledger_entry_id,
+                    resp=None,
+                    unexpected_error=f"{type(exc).__name__}:{exc}",
+                )
+            raise
+        if ledger_entry_id is not None:
+            budget_ledger.finalize_batch_entry(ledger_entry_id, resp=resp)
+        if not resp.ok:
+            logging.error("Mistral API cagrisi basarisiz (otomatik yeniden deneme YOK): HTTP %s | %s", resp.http_status or 0, resp.error)
+            return 4
+        _, unmatched = audit_urls(resp.raw_text, selected)
+        report_out = output_path(f"{prefix_base}_raw", run_date, "md")
+        md_text = render_mistral_legacy_markdown(
+            resp.raw_text,
+            run_date=run_date,
+            requested_model=model,
+            actual_model=resp.actual_model or model,
+            finish_reason=resp.finish_reason,
+            prompt_tokens=resp.prompt_tokens,
+            completion_tokens=resp.completion_tokens,
+            total_tokens=resp.total_tokens,
+            estimated_cost_usd=resp.estimated_cost_usd,
+            unmatched_urls=unmatched,
+            is_sample=is_sample,
+        )
+        write_text_atomic(report_out, md_text)
+        logging.info("HTTP_STATUS: %s | TOKENS: total=%s | REPORT: %s", resp.http_status, resp.total_tokens, report_out)
+        return 0
+    finally:
+        exec_lock.release()
 
 
 if __name__ == "__main__":

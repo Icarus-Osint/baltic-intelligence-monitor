@@ -78,6 +78,8 @@ class OfflineTestCase(unittest.TestCase):
         super().setUp()
         self._tmp = tempfile.TemporaryDirectory(prefix="osint_test_")
         self.tmp_dir = Path(self._tmp.name)
+        self._prev_budget_dir = os.environ.get("OSINT_BUDGET_STATE_DIR")
+        os.environ["OSINT_BUDGET_STATE_DIR"] = str(self.tmp_dir / "budget_state")
         self._sock_patch = mock.patch.object(socket, "socket", side_effect=_blocked_network)
         self._conn_patch = mock.patch.object(socket, "create_connection", side_effect=_blocked_network)
         self._sock_patch.start()
@@ -87,5 +89,9 @@ class OfflineTestCase(unittest.TestCase):
         _clear_root_loggers()
         self._conn_patch.stop()
         self._sock_patch.stop()
+        if self._prev_budget_dir is None:
+            os.environ.pop("OSINT_BUDGET_STATE_DIR", None)
+        else:
+            os.environ["OSINT_BUDGET_STATE_DIR"] = self._prev_budget_dir
         self._tmp.cleanup()
         super().tearDown()
