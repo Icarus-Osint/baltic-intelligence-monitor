@@ -14,7 +14,7 @@ from ..config import ProjectSettings, allocate_output_path, load_settings
 from ..config_loader import GuardrailsConfig, PricingConfig, load_pricing_config
 from ..export.json_exporter import allocate_batch_dir, export_raw_batch_json, write_json_atomic
 from ..export.markdown_exporter import render_consolidated_markdown, write_text_atomic
-from ..models import assign_candidate_ids
+from ..models import CandidateRecord, assign_candidate_ids
 from ..providers.base import (
     BaseLLMProvider,
     ProviderRequest,
@@ -158,10 +158,7 @@ def build_candidate_payload(
             "source_country": item.get("source_country", ""),
             "gdelt_seen_date_not_publication_date": item.get("gdelt_seen_date", ""),
             "discovery_category": item.get("discovery_category", ""),
-        })
-        if include_normalized_url:
-            entry["inspection_state"] = item.get("inspection_state", "not_inspected")
-        entry.update({
+            "inspection_state": item.get("inspection_state", CandidateRecord.from_dict(item).inspection_state),
             "page_access_status": item.get("page_access_status", ""),
             "page_title": item.get("page_title", ""),
             "publication_date_from_page": item.get("publication_date_from_page", ""),
@@ -228,14 +225,15 @@ def build_structured_messages(
         "   - Her kaydı YALNIZCA girdide verilen birebir `candidate_id` (ör. `C001`) ile tanımla.\n"
         "   - `records` veya `top_5_valuable_candidate_ids` içine URL KOPYALAMA, YAZMA veya UYDURMA; orijinal URL, yönlendirme URL'si, "
         "tarih, dil ve yayıncı alanları Python tarafından girdi JSON'undan otomatik geri yüklenir.\n"
-        "2. İKİ AŞAMALI DOĞRULAMA VE METİN TUTARLILIĞI:\n"
+        "2. İKİ AŞAMALI DOĞRULAMA, DENETİM DURUMU (`inspection_state`) VE METİN TUTARLILIĞI:\n"
         "   - `Verified` etiketini ASLA kullanma.\n"
         "   - `page_access_verification_status`: Girdide `page_access_status` içinde 'HTTP 200' VE dolu bir `page_text_excerpt` "
         "varsa `Partially verified`; aksi hâlde `Not verified` yaz.\n"
         "   - `factual_claim_verification_status`: Her zaman `Pending Antigravity primary inspection` yaz.\n"
-        "   - KRİTİK TUTARLILIK: Eğer girdide `page_text_excerpt` DOLU ise, mutlaka çıkarılan sayfa metnini özetle ve ASLA "
-        "'Sayfa içeriğine otomatik erişilemedi' veya 'yalnızca GDELT başlığı mevcuttur' yazma! Yalnızca `page_text_excerpt` BOŞ "
-        "olduğunda sayfa içeriğine erişilemediğini açıkça belirt ve başlıktan gövde içeriği tahmin etme.\n"
+        "   - KRİTİK TUTARLILIK:\n"
+        "     * `page_text_excerpt` DOLU ise (`inspection_state='inspected'`): çıkarılan sayfa metnini özetle; ASLA 'erişilemedi' veya 'incelenemedi' yazma!\n"
+        "     * `inspection_state='not_inspected'` (denetim sınırı dışında) ise: sayfa erişimi hiç denenmedi! 'Sayfa içeriğine otomatik erişilemedi' ASLA yazma; 'Sayfa henüz otomatik olarak incelenmedi (denetim sınırı dışında); yalnızca GDELT başlığı ve üst verisi mevcuttur' yaz.\n"
+        "     * `inspection_state='inaccessible'` ve `page_text_excerpt` BOŞ ise: 'Sayfa içeriğine otomatik erişilemedi' yaz ve başlıktan gövde içeriği tahmin etme.\n"
         "3. BAŞLIK VE YAYIN TARİHİ KORUMASI: İmla/noktalama temizliği önereceksen bunu ayrı `normalized_title` alanına yaz "
         "(gerekmiyorsa `\"\"` bırak). `original_title`, `publication_date`, `publication_language` ve `publisher_country` "
         "değerlerini girdiyle tutarlı tut; `gdelt_seen_date_not_publication_date` değerini yayın tarihi olarak kullanma.\n"
@@ -274,7 +272,7 @@ def build_structured_messages(
         '      "geographic_relevance": ["gerçekte konu edilen ülke/bölgeler"],\n'
         '      "page_access_verification_status": "Partially verified | Not verified",\n'
         '      "factual_claim_verification_status": "Pending Antigravity primary inspection",\n'
-        '      "content_summary": "page_text_excerpt doluysa metne dayalı özet (asla erişilemedi yazma); boşsa sayfa metni yok notu",\n'
+        '      "content_summary": "inspected ise sayfa metni özeti; not_inspected ise sayfa henüz incelenmedi notu; inaccessible ise erişilemedi notu",\n'
         '      "thesis_relevance_tier": "Direct | Indirect | Background | Irrelevant",\n'
         '      "thesis_relevance": "seçilen düzeyin kanıta dayalı gerekçesi (abartısız ve dürüst)",\n'
         '      "reliability_notes": "sahiplik/siyasi konum/erişim durumu ve Antigravity tarafından neyin kontrol edilmesi gerektiği"\n'

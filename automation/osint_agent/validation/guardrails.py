@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 from ..config import load_settings
 from ..config_loader import GuardrailsConfig, load_guardrails_config
+from ..models import CandidateRecord
 
 
 def resolve_guardrails(guardrails: GuardrailsConfig | None = None) -> GuardrailsConfig:
@@ -29,36 +31,44 @@ def expected_page_access_verification_status(cand: dict[str, Any]) -> str:
     return "Not verified"
 
 
-def check_geographic_grounding(geo_list: Any, cand: dict[str, Any]) -> list[str]:
-    """Reject ungrounded country claims when title, page excerpt, and country lack evidence."""
+def _normalize_unicode_text(text: Any) -> str:
+    return unicodedata.normalize("NFC", str(text or "")).strip()
+
+
+def _matches_alias_token(entry_norm: str, alias: str) -> bool:
+    return bool(re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", entry_norm, re.UNICODE))
+
+
+def check_geographic_grounding(
+    geo_list: Any,
+    cand: dict[str, Any],
+    *,
+    guardrails: GuardrailsConfig | None = None,
+) -> list[str]:
+    """Reject ungrounded country claims when article title/page text lack evidence (excludes publisher country)."""
+    cfg = resolve_guardrails(guardrails)
     errors: list[str] = []
     if not isinstance(geo_list, list) or not geo_list:
         return ["missing_or_empty_geographic_relevance"]
-    haystack = " ".join([
+
+    haystack = _normalize_unicode_text(" ".join([
         str(cand.get("title") or ""),
         str(cand.get("page_title") or ""),
         str(cand.get("page_text_excerpt") or ""),
-        str(cand.get("source_country") or ""),
-    ]).lower()
+    ])).casefold()
 
-    country_evidence_patterns = {
-        "latvia": r"(latv|letony|riika|riga\b|lettland|łotw|латв)",
-        "estonia": r"(eston|eesti|tallinn|estland|narva|эстон)",
-        "lithuania": r"(lithuan|lietuv|litvany|litau|lituani|wiln|vilni|litw|литв|kaliningrad)",
-    }
-    alias_map = {
-        "letonya": "latvia",
-        "latvia": "latvia",
-        "estonia": "estonia",
-        "estonya": "estonia",
-        "litvanya": "lithuania",
-        "lithuania": "lithuania",
-    }
+    alias_map = cfg.geographic_canonical_aliases
+    evidence_patterns = cfg.geographic_evidence_patterns
     for entry in geo_list:
-        low = str(entry).strip().lower()
+        entry_norm = _normalize_unicode_text(entry).casefold()
+        checked_canonicals: set[str] = set()
         for alias, canonical in alias_map.items():
-            if alias in low and not re.search(country_evidence_patterns[canonical], haystack):
-                errors.append(f"ungrounded_country:{entry}")
+            if canonical in checked_canonicals or canonical not in evidence_patterns:
+                continue
+            if _matches_alias_token(entry_norm, alias):
+                checked_canonicals.add(canonical)
+                if not evidence_patterns[canonical].search(haystack):
+                    errors.append(f"ungrounded_country:{entry}")
     return errors
 
 
@@ -94,19 +104,22 @@ def evaluate_thesis_relevance_guardrail(
     *,
     guardrails: GuardrailsConfig | None = None,
 ) -> tuple[str, list[str], str]:
-    """Prevent Baltic/Lithuania/generic news articles from auto-qualifying as Direct."""
+    """Enforce evidence-based relevance tiers; prevent overclaims from country mentions or uninspected pages."""
     cfg = resolve_guardrails(guardrails)
     warnings: list[str] = []
-    title_text = " ".join([
+    title_text = _normalize_unicode_text(" ".join([
         str(cand.get("title") or ""),
         str(cand.get("page_title") or ""),
-    ])
-    full_text = f"{title_text} {cand.get('page_text_excerpt') or ''}"
+    ]))
+    excerpt_text = _normalize_unicode_text(cand.get("page_text_excerpt") or "")
+    full_text = f"{title_text} {excerpt_text}".strip()
+    explicit_state = str(cand.get("inspection_state") or "").strip()
+    inferred_state = explicit_state or CandidateRecord.from_dict(cand).inspection_state
 
     has_ee_lv = bool(cfg.estonia_latvia_evidence_re.search(full_text))
     has_policy = bool(cfg.derussification_policy_evidence_re.search(full_text))
     has_comp = bool(cfg.comparative_context_evidence_re.search(full_text))
-    has_excerpt = bool(str(cand.get("page_text_excerpt") or "").strip())
+    has_excerpt = bool(excerpt_text)
 
     if raw_tier != "Direct":
         if raw_tier == "Indirect" and not has_comp and not (has_ee_lv and has_policy):
@@ -114,13 +127,24 @@ def evaluate_thesis_relevance_guardrail(
         return raw_tier, warnings, ""
 
     if has_ee_lv and has_policy:
+        if explicit_state == "not_inspected" or (not has_excerpt and inferred_state == "not_inspected"):
+            note = (
+                "Başlık düzeyinde Estonya/Letonya de-Rusifikasyon/dil politikası sinyali var; "
+                "ancak sayfa henüz otomatik incelenmediği (`not_inspected`) için muhafazakâr olarak `Indirect` düzeyinde tutuldu."
+            )
+            warnings.append("uninspected_direct_capped_to_indirect")
+            return "Indirect", warnings, note
         if not has_excerpt:
-            note = "Başlık düzeyinde doğrudan Estonya/Letonya de-Rusifikasyon sinyali var; ancak sayfa metni doğrulanmadığı için kesinlik içerik incelemesine bağlıdır."
-            warnings.append("direct_headline_only_needs_inspection")
-            return "Direct", warnings, note
+            note = (
+                "Başlık düzeyinde Estonya/Letonya de-Rusifikasyon sinyali var; "
+                "ancak sayfa metni doğrulanamadığı için muhafazakâr olarak `Indirect` düzeyinde tutuldu."
+            )
+            warnings.append("no_excerpt_direct_capped_to_indirect")
+            return "Indirect", warnings, note
         return "Direct", warnings, ""
 
-    downgraded_tier = "Indirect" if (has_ee_lv or has_comp) else "Background"
+    # Country mention alone without policy evidence cannot earn Direct or Indirect (unless comparative context exists).
+    downgraded_tier = "Indirect" if has_comp else "Background"
     warnings.append(f"baltic_overclaim_prevented:Direct->{downgraded_tier}")
     reason_bits = []
     if not has_ee_lv:
@@ -143,6 +167,19 @@ def is_official_source_domain(
     return bool(cfg.official_institution_domain_re.search((domain or "").strip()))
 
 
+_UNINSPECTED_NOT_INSPECTED_OK_RE = re.compile(
+    r"(henüz\s+(?:otomatik\s+)?incelenmed|otomatik\s+(?:olarak\s+)?incelenmed|incelenmedi|"
+    r"denetim\s+sınır|not\s+(?:yet\s+)?inspected|beyond\s+inspection\s+limit)",
+    re.IGNORECASE | re.UNICODE,
+)
+_FALSE_INACCESSIBLE_CLAIM_RE = re.compile(
+    r"(sayfa içeriğine.*erişil|içeriğe.*erişil|otomatik erişilemedi|erişilemiyor|"
+    r"sayfa açılmadı|content could not be accessed|could not be accessed|access failed|"
+    r"inaccessible|HTTP\s+403|HTTP\s+404|timed\s*out|timeout)",
+    re.IGNORECASE | re.UNICODE,
+)
+
+
 def check_access_narrative_consistency(
     cand: dict[str, Any],
     rec: dict[str, Any],
@@ -152,12 +189,15 @@ def check_access_narrative_consistency(
     *,
     guardrails: GuardrailsConfig | None = None,
 ) -> list[str]:
-    """Detect contradictions between recorded input page access and model summary/narrative."""
+    """Detect contradictions between recorded input inspection_state/page access and model narrative."""
     cfg = resolve_guardrails(guardrails)
     flags: list[str] = []
+    inspection_state = CandidateRecord.from_dict(cand).inspection_state
     has_extracted_text = expected_page_access_verification_status(cand) == "Partially verified"
-    summary_text = str(rec.get("content_summary") or "")
-    narrative_text = f"{rec.get('thesis_relevance') or ''} {rec.get('reliability_notes') or ''}"
+    summary_text = _normalize_unicode_text(rec.get("content_summary") or "")
+    narrative_text = _normalize_unicode_text(
+        f"{rec.get('thesis_relevance') or ''} {rec.get('reliability_notes') or ''}"
+    )
 
     if has_extracted_text:
         if cfg.inaccessible_claim_re.search(summary_text):
@@ -169,6 +209,25 @@ def check_access_narrative_consistency(
             flags.append("narrative_contradicts_page_access_evidence")
             audit["contradictory_summary_flags"].append(
                 f"{rec_label}:narrative_contradicts_page_access_evidence({cid_or_url})"
+            )
+        return flags
+
+    if inspection_state == "not_inspected":
+        has_not_inspected_phrase = bool(_UNINSPECTED_NOT_INSPECTED_OK_RE.search(summary_text))
+        has_false_inaccessible = bool(_FALSE_INACCESSIBLE_CLAIM_RE.search(summary_text))
+        if has_false_inaccessible and not has_not_inspected_phrase:
+            flags.append("uninspected_misdescribed_as_inaccessible")
+            audit["contradictory_summary_flags"].append(
+                f"{rec_label}:uninspected_misdescribed_as_inaccessible({cid_or_url})"
+            )
+            return flags
+        summary_low = summary_text.casefold()
+        if not has_not_inspected_phrase and not any(
+            kw in summary_low for kw in ("başlık", "headline", "incelenmed", "denetim", "not inspected")
+        ):
+            flags.append("missing_uninspected_content_disclaimer")
+            audit["headline_only_inference_warnings"].append(
+                f"{rec_label}:missing_uninspected_content_disclaimer({cid_or_url})"
             )
         return flags
 

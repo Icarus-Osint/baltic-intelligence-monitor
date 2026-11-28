@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,8 @@ class GuardrailsConfig:
     derussification_policy_evidence_re: re.Pattern[str]
     comparative_context_evidence_re: re.Pattern[str]
     inaccessible_claim_re: re.Pattern[str]
+    geographic_canonical_aliases: dict[str, str] = field(default_factory=dict)
+    geographic_evidence_patterns: dict[str, re.Pattern[str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -162,9 +165,58 @@ def load_guardrails_config(config_dir: Path) -> GuardrailsConfig:
         if not isinstance(pat_str, str) or not pat_str.strip():
             raise ConfigValidationError(f"{path}: patterns.{pname} must be a non-empty regex string")
         try:
-            compiled[pname] = re.compile(pat_str, re.IGNORECASE)
+            compiled[pname] = re.compile(pat_str, re.IGNORECASE | re.UNICODE)
         except re.error as exc:
             raise ConfigValidationError(f"{path}: invalid regex in patterns.{pname}: {exc}") from exc
+
+    default_geo_aliases = {
+        "letonya": "latvia",
+        "latvia": "latvia",
+        "estonia": "estonia",
+        "estonya": "estonia",
+        "litvanya": "lithuania",
+        "lithuania": "lithuania",
+    }
+    default_geo_patterns = {
+        "latvia": re.compile(r"(?<!\w)(?:latv\w*|letony\w*|riika\w*|riga\b|lettland\w*|łotw\w*|lotyš\w*|латв\w*)", re.IGNORECASE | re.UNICODE),
+        "estonia": re.compile(r"(?<!\w)(?:eston\w*|eest[il]\w*|tallinn?\w*|estland\w*|narv\w*|igaun(?:ij\w*|iet\w*)|эстон\w*)", re.IGNORECASE | re.UNICODE),
+        "lithuania": re.compile(r"(?<!\w)(?:lithuan\w*|lietuv\w*|litvany\w*|litau\w*|litw\w*|wiln\w*|vilni\w*|литв\w*|kaliningrad\w*)", re.IGNORECASE | re.UNICODE),
+    }
+
+    geo_aliases_map = dict(default_geo_aliases)
+    geo_patterns_map = dict(default_geo_patterns)
+    geo_raw = raw.get("geographic_grounding")
+    if geo_raw is not None:
+        if not isinstance(geo_raw, dict):
+            raise ConfigValidationError(f"{path}: 'geographic_grounding' must be an object")
+        ca_raw = geo_raw.get("canonical_aliases")
+        if ca_raw is not None:
+            if not isinstance(ca_raw, dict):
+                raise ConfigValidationError(f"{path}: geographic_grounding.canonical_aliases must be an object")
+            geo_aliases_map = {}
+            for canonical, aliases in ca_raw.items():
+                can_key = unicodedata.normalize("NFC", str(canonical)).strip().casefold()
+                if not can_key or not isinstance(aliases, list) or not aliases:
+                    raise ConfigValidationError(f"{path}: invalid canonical_aliases for '{canonical}'")
+                for alias in aliases:
+                    alias_norm = unicodedata.normalize("NFC", str(alias)).strip().casefold()
+                    if alias_norm:
+                        geo_aliases_map[alias_norm] = can_key
+        ep_raw = geo_raw.get("evidence_patterns")
+        if ep_raw is not None:
+            if not isinstance(ep_raw, dict):
+                raise ConfigValidationError(f"{path}: geographic_grounding.evidence_patterns must be an object")
+            geo_patterns_map = {}
+            for canonical, pat_val in ep_raw.items():
+                can_key = unicodedata.normalize("NFC", str(canonical)).strip().casefold()
+                if not can_key or not isinstance(pat_val, str) or not pat_val.strip():
+                    raise ConfigValidationError(f"{path}: invalid evidence_pattern for '{canonical}'")
+                try:
+                    geo_patterns_map[can_key] = re.compile(pat_val, re.IGNORECASE | re.UNICODE)
+                except re.error as exc:
+                    raise ConfigValidationError(
+                        f"{path}: invalid regex in geographic_grounding.evidence_patterns.{canonical}: {exc}"
+                    ) from exc
 
     return GuardrailsConfig(
         factual_claim_verification_default=default_ver.strip(),
@@ -181,6 +233,8 @@ def load_guardrails_config(config_dir: Path) -> GuardrailsConfig:
         derussification_policy_evidence_re=compiled["derussification_policy_evidence_re"],
         comparative_context_evidence_re=compiled["comparative_context_evidence_re"],
         inaccessible_claim_re=compiled["inaccessible_claim_re"],
+        geographic_canonical_aliases=geo_aliases_map,
+        geographic_evidence_patterns=geo_patterns_map,
     )
 
 

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import codecs
 import email.utils
 import ipaddress
+import re
 import socket
 import time
 from collections.abc import Callable, Iterable
@@ -134,9 +136,71 @@ def parse_retry_after_seconds(
         return None
 
 
+_HEADER_CHARSET_RE = re.compile(r"""charset\s*=\s*["']?([A-Za-z0-9._-]+)["']?""", re.IGNORECASE)
+_META_CHARSET_RE = re.compile(
+    rb"""<meta\b[^>]{0,256}?\bcharset\s*=\s*["']?\s*([A-Za-z0-9._-]+)""",
+    re.IGNORECASE,
+)
+_META_HTTP_EQUIV_RE = re.compile(
+    rb"""<meta\b[^>]{0,256}?content\s*=\s*["'][^"']*charset\s*=\s*([A-Za-z0-9._-]+)""",
+    re.IGNORECASE,
+)
+
+
+def _is_valid_codec(encoding_name: str | None) -> str | None:
+    if not encoding_name or not isinstance(encoding_name, str):
+        return None
+    cleaned = encoding_name.strip().strip("\"'")
+    if not cleaned:
+        return None
+    try:
+        codecs.lookup(cleaned)
+    except LookupError:
+        return None
+    return cleaned
+
+
 def _safe_encoding(response: object) -> str:
     enc = getattr(response, "encoding", None)
-    return enc if isinstance(enc, str) and enc.strip() else "utf-8"
+    return _is_valid_codec(enc) or "utf-8"
+
+
+def resolve_response_encoding(response: object, raw_bytes: bytes) -> str:
+    """Resolve response text encoding from BOM, Content-Type charset, HTML meta, strict UTF-8, or fallback."""
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+
+    headers = getattr(response, "headers", None) or {}
+    content_type = ""
+    if isinstance(headers, dict) or hasattr(headers, "get"):
+        content_type = str(headers.get("Content-Type") or headers.get("content-type") or "")
+    header_match = _HEADER_CHARSET_RE.search(content_type)
+    if header_match:
+        codec = _is_valid_codec(header_match.group(1))
+        if codec:
+            return codec
+
+    head_sample = raw_bytes[:8192]
+    for meta_re in (_META_CHARSET_RE, _META_HTTP_EQUIV_RE):
+        meta_match = meta_re.search(head_sample)
+        if meta_match:
+            codec = _is_valid_codec(meta_match.group(1).decode("ascii", errors="ignore"))
+            if codec:
+                return codec
+
+    # Many modern servers omit '; charset=utf-8' in Content-Type, making requests default to ISO-8859-1.
+    try:
+        raw_bytes.decode("utf-8", errors="strict")
+        return "utf-8"
+    except UnicodeDecodeError:
+        pass
+
+    apparent = _is_valid_codec(getattr(response, "apparent_encoding", None))
+    if apparent:
+        return apparent
+    return _safe_encoding(response)
 
 
 def _read_bounded_body(response: requests.Response, max_bytes: int) -> tuple[str, bool]:
@@ -188,8 +252,8 @@ def _read_bounded_body(response: requests.Response, max_bytes: int) -> tuple[str
                         pass
 
     if used_stream:
-        encoding = _safe_encoding(response)
         raw_bytes = b"".join(chunks)
+        encoding = resolve_response_encoding(response, raw_bytes)
         return raw_bytes.decode(encoding, errors="replace"), truncated
 
     # Fallback path (e.g. unit-test Mock response returning .text directly)
@@ -198,8 +262,9 @@ def _read_bounded_body(response: requests.Response, max_bytes: int) -> tuple[str
         if len(raw_content) > max_bytes:
             truncated = True
             raw_content = raw_content[:max_bytes]
-        encoding = _safe_encoding(response)
-        return bytes(raw_content).decode(encoding, errors="replace"), truncated
+        raw_bytes = bytes(raw_content)
+        encoding = resolve_response_encoding(response, raw_bytes)
+        return raw_bytes.decode(encoding, errors="replace"), truncated
 
     raw_text = getattr(response, "text", "")
     text_str = raw_text if isinstance(raw_text, str) else str(raw_text or "")

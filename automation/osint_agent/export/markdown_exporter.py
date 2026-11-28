@@ -62,6 +62,7 @@ def render_consolidated_markdown(consolidated: dict[str, Any], audit: dict[str, 
     acc = consolidated["accounting"]
     counts = consolidated["summary_counts"]
     tiers = counts["relevance_tiers"]
+    insp_counts = counts.get("inspection_states") or {}
     provider_slug = str(meta.get("provider") or "mistral").strip().lower()
     provider_label = "Gemini" if provider_slug == "gemini" else "Mistral"
 
@@ -79,8 +80,23 @@ def render_consolidated_markdown(consolidated: dict[str, Any], audit: dict[str, 
         ),
         f"- **Tam Aday Muhasebesi:** doğrulanan=`{acc['validated_count']}`, reddedilen/eksik=`{acc['rejected_or_incomplete_count']}`, işlenmeyen=`{acc['unprocessed_count']}` | invariant=`{'PASS' if acc['accounting_check_passed'] else 'FAIL'}`",
         f"- **Tez İlişki Dağılımı:** `Direct={tiers.get('Direct', 0)}`, `Indirect={tiers.get('Indirect', 0)}`, `Background={tiers.get('Background', 0)}`, `Irrelevant={tiers.get('Irrelevant', 0)}` (koruma düşürmesi=`{counts['relevance_overclaims_downgraded']}`)",
-        f"- **İnceleme Gerektiren (Review Flag) / Çelişkili Özet:** `{counts.get('review_flagged_records', 0)}` kayıt / `{counts.get('contradictory_summary_flags', 0)}` bayrak",
     ]
+    if insp_counts:
+        lines.append(
+            f"- **Sayfa Denetim Durumu Dağılımı:** `inspected={insp_counts.get('inspected', 0)}`, "
+            f"`not_inspected={insp_counts.get('not_inspected', 0)}`, `inaccessible={insp_counts.get('inaccessible', 0)}`"
+        )
+    if meta.get("historical_live_cost_usd") is not None:
+        lines.append(
+            f"- **Tarihsel Canlı API Kullanımı / Maliyeti (Tekrar Maliyeti $0.0):** "
+            f"prompt=`{_fmt_token(meta.get('historical_live_prompt_tokens'))}`, "
+            f"completion=`{_fmt_token(meta.get('historical_live_completion_tokens'))}`, "
+            f"total=`{_fmt_token(meta.get('historical_live_total_tokens'))}`, "
+            f"maliyet=`${meta.get('historical_live_cost_usd')}`"
+        )
+    lines.append(
+        f"- **İnceleme Gerektiren (Review Flag) / Çelişkili Özet:** `{counts.get('review_flagged_records', 0)}` kayıt / `{counts.get('contradictory_summary_flags', 0)}` bayrak"
+    )
     if meta.get("unknown_pricing_disclaimer"):
         lines.append(f"- **Maliyet Uyarısı:** {meta['unknown_pricing_disclaimer']}")
     gaps = meta.get("coverage_gaps") or []
@@ -90,8 +106,17 @@ def render_consolidated_markdown(consolidated: dict[str, Any], audit: dict[str, 
 
     lines.extend([
         "",
-        "## Genel Değerlendirme",
+        "## Genel Değerlendirme (Deterministik Doğrulama Özeti)",
         consolidated["executive_summary"],
+    ])
+    raw_model_summary = str(consolidated.get("model_raw_executive_summary") or "").strip()
+    if raw_model_summary:
+        lines.extend([
+            "",
+            "### Ham Model Özeti (Doğrulanmamış Model Çıktısı — Referans Amaçlı)",
+            f"> {raw_model_summary}",
+        ])
+    lines.extend([
         "",
         "## Resmî Birincil Belge Boşluk Notu",
         consolidated["official_document_gap_note"],
@@ -112,12 +137,19 @@ def render_consolidated_markdown(consolidated: dict[str, Any], audit: dict[str, 
             lines.append(f"- **Yönlendirilmiş Son URL:** {rec['final_url']}")
         if rec.get("normalized_title"):
             lines.append(f"- **Model Başlık Önerisi (Ayrı Saklandı):** {rec['normalized_title']}")
+        insp_state = str(rec.get("inspection_state") or "not_inspected")
+        insp_label = {
+            "inspected": "inspected (sayfa otomatik incelendi)",
+            "not_inspected": "not_inspected (henüz incelenmedi — denetim sınırı dışında)",
+            "inaccessible": "inaccessible (otomatik erişim başarısız)",
+        }.get(insp_state, insp_state)
         lines.extend([
             f"- **Yayıncı / Alan Adı / Ülke:** {rec['publisher']} (`{rec['publisher_domain']}`) / `{rec['publisher_country']}`",
             f"- **Yayın Dili / GDELT Kategorisi:** `{rec['publication_language']}` / `{rec['discovery_category']}`",
             f"- **Yayın Tarihi (Sayfa) / GDELT Görülme:** `{rec['publication_date']}` / `{rec['gdelt_seen_date']}` | **Olay Tarihi:** `{rec['event_date']}`",
             f"- **Kaynak Türü:** `{rec['source_type']}` | **Resmî Birincil Belge:** `{rec['is_primary_official_document']}`",
             f"- **Coğrafi İlişki:** {', '.join(rec.get('geographic_relevance') or [])}",
+            f"- **Sayfa Denetim Durumu:** `{insp_label}`",
             f"- **Sayfa Erişim Doğrulaması:** `{rec['page_access_verification_status']}` ({rec['page_access_status'] or 'bilgi yok'})",
             f"- **Olgusal İddia Doğrulaması:** `{rec['factual_claim_verification_status']}`",
             f"- **Tez İlişki Düzeyi:** `{rec['thesis_relevance_tier']}` (`{rec['thesis_relevance_tier_tr']}`) — model={rec['thesis_relevance_tier_model']}",

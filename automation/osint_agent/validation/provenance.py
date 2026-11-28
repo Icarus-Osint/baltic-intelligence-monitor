@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from ..config_loader import GuardrailsConfig
-from ..models import assign_candidate_ids
+from ..models import CandidateRecord, assign_candidate_ids
 from .guardrails import (
     check_access_narrative_consistency,
     check_geographic_grounding,
@@ -55,6 +55,7 @@ def build_input_snapshot(
     """Preserve complete verbatim input provenance fields without altering anything."""
     cfg = resolve_guardrails(guardrails)
     pub_date = str(cand.get("publication_date_from_page") or "").strip() or "Belirlenemedi"
+    norm_cand = CandidateRecord.from_dict(cand)
     return {
         "candidate_id": str(cand.get("candidate_id") or "").strip(),
         "original_url": str(cand.get("url") or "").strip(),
@@ -68,6 +69,7 @@ def build_input_snapshot(
         "publication_date": pub_date,
         "gdelt_seen_date": str(cand.get("gdelt_seen_date") or "").strip(),
         "discovery_category": str(cand.get("discovery_category") or "").strip(),
+        "inspection_state": norm_cand.inspection_state,
         "page_access_status": str(cand.get("page_access_status") or "").strip(),
         "http_status": cand.get("http_status"),
         "page_access_verification_status": expected_page_access_verification_status(cand),
@@ -185,7 +187,7 @@ def lock_and_validate_record(
         )
         corrections.append(f"publisher_country_locked:{got_country}->{exp_country}")
 
-    geo_errs = check_geographic_grounding(rec.get("geographic_relevance"), cand)
+    geo_errs = check_geographic_grounding(rec.get("geographic_relevance"), cand, guardrails=cfg)
     for ge in geo_errs:
         audit["geographic_errors"].append(f"{rec_label}:{ge}")
 
@@ -255,6 +257,7 @@ def lock_and_validate_record(
         "source_type": got_type,
         "is_primary_official_document": is_primary,
         "geographic_relevance": list(rec.get("geographic_relevance") or []),
+        "inspection_state": snapshot["inspection_state"],
         "page_access_status": snapshot["page_access_status"],
         "page_access_verification_status": snapshot["page_access_verification_status"],
         "factual_claim_verification_status": cfg.factual_claim_verification_default,
