@@ -1,5 +1,5 @@
-google-genai>=1.0.0
-python-dotenv>=1.0.1
-requests>=2.31.0
-beautifulsoup4>=4.12.0
-tzdata>=2024.1
+# Full installation profile (backward-compatible default for setup.bat).
+# Includes core OSINT collection/Mistral/CSV-QA packages plus optional Gemini SDK.
+# For collection-only, Mistral-only, or CSV QA environments, install:
+#   pip install -r requirements-core.txt
+-r requirements-gemini.txt

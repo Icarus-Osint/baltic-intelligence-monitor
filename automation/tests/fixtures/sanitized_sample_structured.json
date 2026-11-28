@@ -1,0 +1,221 @@
+{
+  "executive_summary": "Synthetic sample replay summary.",
+  "official_document_gap_note": "No official parliamentary texts in synthetic sample.",
+  "records": [
+    {
+      "candidate_id": "C001",
+      "original_url": "https://err.ee/synthetic/sample-01",
+      "final_url": "https://err.ee/synthetic/sample-01",
+      "original_title": "Estonia parliamentary language education reform debate",
+      "normalized_title": "Estonia parliamentary language education reform debate",
+      "publisher": "ERR",
+      "publisher_domain": "err.ee",
+      "publisher_country": "Estonia",
+      "publication_language": "English",
+      "publication_date": "2026-11-22",
+      "event_date": "2026-11-22",
+      "source_type": "News Article",
+      "geographic_relevance": [
+        "Estonia"
+      ],
+      "page_access_verification_status": "Partially verified",
+      "factual_claim_verification_status": "Pending Antigravity primary inspection",
+      "verification_status": "Partially verified",
+      "content_summary": "Riigikogu debated Estonian language transition in schools.",
+      "thesis_relevance_tier": "Direct",
+      "thesis_relevance": "Dogrudan iliski.",
+      "reliability_notes": "Automated pre-check only."
+    },
+    {
+      "candidate_id": "C002",
+      "original_url": "https://lsm.lv/synthetic/sample-02",
+      "final_url": "https://lsm.lv/synthetic/sample-02",
+      "original_title": "Latvia state language policy for public broadcasting",
+      "normalized_title": "Latvia state language policy for public broadcasting",
+      "publisher": "LSM",
+      "publisher_domain": "lsm.lv",
+      "publisher_country": "Latvia",
+      "publication_language": "English",
+      "publication_date": "2026-11-22",
+      "event_date": "2026-11-22",
+      "source_type": "News Article",
+      "geographic_relevance": [
+        "Latvia"
+      ],
+      "page_access_verification_status": "Partially verified",
+      "factual_claim_verification_status": "Pending Antigravity primary inspection",
+      "verification_status": "Partially verified",
+      "content_summary": "Saeima debated Latvian state language policy and Russian minority media rules.",
+      "thesis_relevance_tier": "Direct",
+      "thesis_relevance": "Dogrudan iliski.",
+      "reliability_notes": "Automated pre-check only."
+    },
+    {
+      "candidate_id": "C003",
+      "original_url": "https://lrt.lt/synthetic/sample-03",
+      "final_url": "https://lrt.lt/synthetic/sample-03",
+      "original_title": "Lithuania public television digital strategy in Vilnius",
+      "normalized_title": "Lithuania public television digital strategy in Vilnius",
+      "publisher": "LRT",
+      "publisher_domain": "lrt.lt",
+      "publisher_country": "Lithuania",
+      "publication_language": "English",
+      "publication_date": "2026-11-21",
+      "event_date": "2026-11-22",
+      "source_type": "News Article",
+      "geographic_relevance": [
+        "Lithuania"
+      ],
+      "page_access_verification_status": "Partially verified",
+      "factual_claim_verification_status": "Pending Antigravity primary inspection",
+      "verification_status": "Partially verified",
+      "content_summary": "Public media council discussed Lithuanian broadcast programming in Vilnius.",
+      "thesis_relevance_tier": "Direct",
+      "thesis_relevance": "Dogrudan iliski.",
+      "reliability_notes": "Automated pre-check only."
+    },
+    {
+      "candidate_id": "C004",
+      "original_url": "https://example-ua.invalid/synthetic/sample-04",
+      "final_url": "https://example-ua.invalid/synthetic/sample-04",
+      "original_title": "Ukraine Black Sea maritime drone incident report",
+      "normalized_title": "Ukraine Black Sea maritime drone incident report",
+      "publisher": "UA Synthetic",
+      "publisher_domain": "example-ua.invalid",
+      "publisher_country": "Ukraine",
+      "publication_language": "English",
+      "publication_date": "2026-11-22",
+      "event_date": "2026-11-22",
+      "source_type": "News Article",
+      "geographic_relevance": [
+        "Ukraine"
+      ],
+      "page_access_verification_status": "Partially verified",
+      "factual_claim_verification_status": "Pending Antigravity primary inspection",
+      "verification_status": "Partially verified",
+      "content_summary": "Maritime security forces reported an incident in the Black Sea.",
+      "thesis_relevance_tier": "Direct",
+      "thesis_relevance": "Dogrudan iliski.",
+      "reliability_notes": "Automated pre-check only."
+    },
+    {
+      "candidate_id": "C005",
+      "original_url": "https://yle.fi/synthetic/sample-05",
+      "final_url": "https://yle.fi/synthetic/sample-05",
+      "original_title": "Baltic regional NATO infrastructure exercise #5",
+      "normalized_title": "Baltic regional NATO infrastructure exercise #5",
+      "publisher": "Yle",
+      "publisher_domain": "yle.fi",
+      "publisher_country": "Finland",
+      "publication_language": "English",
+      "publication_date": "2026-11-21",
+      "event_date": "2026-11-22",
+      "source_type": "News Article",
+      "geographic_relevance": [
+        "Finland"
+      ],
+      "page_access_verification_status": "Partially verified",
+      "factual_claim_verification_status": "Pending Antigravity primary inspection",
+      "verification_status": "Partially verified",
+      "content_summary": "Regional defense coordination exercise in the Baltic Sea region.",
+      "thesis_relevance_tier": "Background",
+      "thesis_relevance": "Arka plan iliski.",
+      "reliability_notes": "Automated pre-check only."
+    },
+    {
+      "candidate_id": "C006",
+      "original_url": "https://yle.fi/synthetic/sample-06",
+      "final_url": "https://yle.fi/synthetic/sample-06",
+      "original_title": "Baltic regional NATO infrastructure exercise #6",
+      "normalized_title": "Baltic regional NATO infrastructure exercise #6",
+      "publisher": "Yle",
+      "publisher_domain": "yle.fi",
+      "publisher_country": "Finland",
+      "publication_language": "English",
+      "publication_date": "2026-11-21",
+      "event_date": "2026-11-22",
+      "source_type": "News Article",
+      "geographic_relevance": [
+        "Finland"
+      ],
+      "page_access_verification_status": "Partially verified",
+      "factual_claim_verification_status": "Pending Antigravity primary inspection",
+      "verification_status": "Partially verified",
+      "content_summary": "Regional defense coordination exercise in the Baltic Sea region.",
+      "thesis_relevance_tier": "Background",
+      "thesis_relevance": "Arka plan iliski.",
+      "reliability_notes": "Automated pre-check only."
+    },
+    {
+      "candidate_id": "C007",
+      "original_url": "https://yle.fi/synthetic/sample-07",
+      "final_url": "https://yle.fi/synthetic/sample-07",
+      "original_title": "Baltic regional NATO infrastructure exercise #7",
+      "normalized_title": "Baltic regional NATO infrastructure exercise #7",
+      "publisher": "Yle",
+      "publisher_domain": "yle.fi",
+      "publisher_country": "Finland",
+      "publication_language": "English",
+      "publication_date": "2026-11-21",
+      "event_date": "2026-11-22",
+      "source_type": "News Article",
+      "geographic_relevance": [
+        "Finland"
+      ],
+      "page_access_verification_status": "Partially verified",
+      "factual_claim_verification_status": "Pending Antigravity primary inspection",
+      "verification_status": "Partially verified",
+      "content_summary": "Regional defense coordination exercise in the Baltic Sea region.",
+      "thesis_relevance_tier": "Background",
+      "thesis_relevance": "Arka plan iliski.",
+      "reliability_notes": "Automated pre-check only."
+    },
+    {
+      "candidate_id": "C008",
+      "original_url": "https://yle.fi/synthetic/sample-08",
+      "final_url": "https://yle.fi/synthetic/sample-08",
+      "original_title": "Baltic regional NATO infrastructure exercise #8",
+      "normalized_title": "Baltic regional NATO infrastructure exercise #8",
+      "publisher": "Yle",
+      "publisher_domain": "yle.fi",
+      "publisher_country": "Finland",
+      "publication_language": "English",
+      "publication_date": "2026-11-21",
+      "event_date": "2026-11-22",
+      "source_type": "News Article",
+      "geographic_relevance": [
+        "Finland"
+      ],
+      "page_access_verification_status": "Partially verified",
+      "factual_claim_verification_status": "Pending Antigravity primary inspection",
+      "verification_status": "Partially verified",
+      "content_summary": "Regional defense coordination exercise in the Baltic Sea region.",
+      "thesis_relevance_tier": "Background",
+      "thesis_relevance": "Arka plan iliski.",
+      "reliability_notes": "Automated pre-check only."
+    }
+  ],
+  "top_5_valuable_candidate_ids": [
+    "C001",
+    "C002",
+    "C003",
+    "C004",
+    "C005"
+  ],
+  "top_5_valuable_urls": [
+    "https://err.ee/synthetic/sample-01",
+    "https://lsm.lv/synthetic/sample-02",
+    "https://lrt.lt/synthetic/sample-03",
+    "https://example-ua.invalid/synthetic/sample-04",
+    "https://yle.fi/synthetic/sample-05"
+  ],
+  "research_questions": [
+    "Q1",
+    "Q2",
+    "Q3"
+  ],
+  "verification_priorities": [
+    "P1",
+    "P2"
+  ]
+}

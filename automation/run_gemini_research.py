@@ -1,324 +1,555 @@
-"""Collect recent Baltic OSINT candidates from GDELT and analyze them with Gemini Free Tier.
+"""Thin CLI wrapper for Gemini OSINT collection & analysis (legacy Markdown + structured mode).
 
-This is a discovery-and-triage workflow, NOT a Deep Research replacement.
-It does not claim independent verification of source claims. Antigravity should
-open and verify the selected original pages in the next stage.
+Default argument-free execution (`python run_gemini_research.py`) preserves the
+scheduled legacy Markdown discovery report untouched. Passing `--structured`
+routes Gemini through the same shared research validation, candidate-ID locking,
+and zero-discard accounting engine as Mistral.
 """
+
 from __future__ import annotations
 
-import json
+import argparse
 import logging
 import os
-import re
+import shutil
 import sys
 import time
-from datetime import datetime, time as dt_time, timedelta, timezone
+from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse, urlunparse
-from zoneinfo import ZoneInfo
 
-import requests
-from bs4 import BeautifulSoup
 from dotenv import load_dotenv
-from google import genai
 
-ROOT = Path(__file__).resolve().parents[1]
-AUTOMATION_DIR = ROOT / "automation"
-INBOX_DIR = ROOT / "02_Raw_Data" / "Gemini_Inbox"
-PROMPT_FILE = ROOT / "00_Rules" / "free_tier_source_discovery_prompt.md"
-LOG_DIR = AUTOMATION_DIR / "logs"
-ENV_FILE = AUTOMATION_DIR / ".env"
-TZ = ZoneInfo("Europe/Istanbul")
-MODEL_DEFAULT = "gemini-3.1-flash-lite"
-GDELT_URL = "https://api.gdeltproject.org/api/v2/doc/doc"
-USER_AGENT = "Mozilla/5.0 (compatible; OSINTResearchStudent/1.0)"
-MAX_PER_QUERY = 35
-MAX_UNIQUE_CANDIDATES = 90
-MAX_PAGES_TO_INSPECT = 60
-PAGE_TEXT_LIMIT = 1800
+try:
+    from google import genai
+except ImportError:  # pragma: no cover - verified explicitly by missing-SDK subprocess tests
+    genai = None  # type: ignore[assignment]
 
-SEARCHES = [
-    ("Estonia", '(Estonia OR Eesti OR Estonian) (language OR education OR citizenship OR media OR minority OR parliament OR security OR defence OR defense OR election OR Russian)'),
-    ("Latvia", '(Latvia OR Latvian OR Latvija) (language OR education OR citizenship OR media OR minority OR parliament OR security OR defence OR defense OR election OR Russian)'),
-    ("Lithuania", '(Lithuania OR Lithuanian OR Lietuva) (parliament OR government OR defence OR defense OR security OR energy OR sanctions OR NATO OR Russia)'),
-    ("Russia", '(Russia OR Russian) (Estonia OR Latvia OR Lithuania OR Baltic) (policy OR security OR NATO OR language OR minority OR disinformation OR sanctions)'),
-    ("Ukraine", '(Ukraine OR Ukrainian) (Estonia OR Latvia OR Lithuania OR Baltic OR NATO) (war OR security OR defence OR defense OR assistance OR sanctions OR energy)'),
-    ("Regional actors", '("Baltic states" OR "Baltic region") (NATO OR EU OR Belarus OR Poland OR Nordic OR Sweden OR Finland OR infrastructure OR security)'),
-    ("De-Russification", '(derussification OR "de-Russification" OR "Russian language" OR Russification) (Estonia OR Latvia OR Lithuania)'),
+AUTOMATION_DIR = Path(__file__).resolve().parent
+if str(AUTOMATION_DIR) not in sys.path:
+    sys.path.insert(0, str(AUTOMATION_DIR))
+
+from osint_agent import (  # noqa: E402
+    ConfigValidationError,
+    ProjectSettings,
+    allocate_output_path,
+    assign_candidate_ids,
+    build_gemini_http_options,
+    collect_gdelt_categories,
+    collect_gdelt_query,
+    compute_date_window,
+    configure_logging,
+    inspect_page_metadata,
+    load_env_secret,
+    load_queries_config,
+    load_settings,
+    log_exception_redacted,
+    normalize_url_for_comparison,
+    validate_all_configs,
+    walk_jsonld,
+)
+from osint_agent.export import (  # noqa: E402
+    allocate_batch_dir,
+    export_dry_run_json,
+    render_consolidated_markdown,
+    render_gemini_legacy_markdown,
+    write_json_atomic,
+    write_text_atomic,
+)
+from osint_agent.pipeline import (  # noqa: E402
+    build_checkpoint_payload,
+    build_dry_run_plan,
+    build_legacy_prompt,
+    enrich_candidates,
+    execute_batched_structured_pipeline,
+    extract_checkpoint_context,
+    resolve_default_max_total_cost,
+    run_offline_replay_pipeline,
+    select_stratified_sample,
+    slugify_model,
+)
+from osint_agent.providers.base import ProviderRequest  # noqa: E402
+from osint_agent.providers.gemini import GeminiProvider  # noqa: E402
+
+__all__ = [
+    "BATCH_SIZE_DEFAULT",
+    "CONFIG_DIR",
+    "ENV_FILE",
+    "GDELT_URL",
+    "INBOX_DIR",
+    "LOG_DIR",
+    "MAX_PAGES_TO_INSPECT",
+    "MAX_PER_QUERY",
+    "MAX_TOKENS_DEFAULT",
+    "MAX_UNIQUE_CANDIDATES",
+    "MODEL_DEFAULT",
+    "PAGE_TEXT_LIMIT",
+    "PROMPT_FILE",
+    "ROOT",
+    "SEARCHES",
+    "TZ",
+    "USER_AGENT",
+    "build_gemini_http_options",
+    "build_model_prompt",
+    "date_window",
+    "gdelt_search",
+    "genai",
+    "inspect_page",
+    "main",
+    "normalize_url",
+    "output_path",
+    "parse_args",
+    "setup_logging",
+    "walk_jsonld",
 ]
 
+_BASE_SETTINGS = load_settings(AUTOMATION_DIR)
+ROOT = _BASE_SETTINGS.root_dir
+INBOX_DIR = _BASE_SETTINGS.gemini_inbox_dir
+PROMPT_FILE = _BASE_SETTINGS.prompt_file
+LOG_DIR = _BASE_SETTINGS.log_dir
+ENV_FILE = _BASE_SETTINGS.env_file
+CONFIG_DIR = _BASE_SETTINGS.config_dir
+TZ = _BASE_SETTINGS.tz
+MODEL_DEFAULT = _BASE_SETTINGS.gemini_model_default
+BATCH_SIZE_DEFAULT = _BASE_SETTINGS.mistral_batch_size_default
+MAX_TOKENS_DEFAULT = _BASE_SETTINGS.mistral_max_tokens_default
+GDELT_URL = _BASE_SETTINGS.gdelt_url
+USER_AGENT = _BASE_SETTINGS.user_agent
+MAX_PER_QUERY = _BASE_SETTINGS.gdelt_max_per_query
+MAX_UNIQUE_CANDIDATES = _BASE_SETTINGS.max_unique_candidates
+MAX_PAGES_TO_INSPECT = _BASE_SETTINGS.max_pages_to_inspect
+PAGE_TEXT_LIMIT = _BASE_SETTINGS.page_text_limit
+SEARCHES = list(load_queries_config(CONFIG_DIR))
 
-def setup_logging() -> None:
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_file = LOG_DIR / f"gemini_free_run_{datetime.now(TZ):%Y-%m-%d_%H-%M-%S}.log"
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s | %(levelname)s | %(message)s",
-        handlers=[logging.FileHandler(log_file, encoding="utf-8"), logging.StreamHandler(sys.stdout)],
+
+def _runtime_settings() -> ProjectSettings:
+    base = load_settings(AUTOMATION_DIR)
+    return replace(
+        base,
+        root_dir=ROOT,
+        automation_dir=AUTOMATION_DIR,
+        config_dir=CONFIG_DIR,
+        env_file=ENV_FILE,
+        prompt_file=PROMPT_FILE,
+        log_dir=LOG_DIR,
+        gemini_inbox_dir=INBOX_DIR,
+        tz=TZ,
+        gdelt_url=GDELT_URL,
+        user_agent=USER_AGENT,
+        gdelt_max_per_query=MAX_PER_QUERY,
+        max_unique_candidates=MAX_UNIQUE_CANDIDATES,
+        max_pages_to_inspect=MAX_PAGES_TO_INSPECT,
+        page_text_limit=PAGE_TEXT_LIMIT,
     )
+
+
+def setup_logging(secrets: tuple[str, ...] = ()):
+    return configure_logging(LOG_DIR, "gemini_free_run", TZ, secrets=secrets, force=True)
 
 
 def output_path(prefix: str, run_date: str, suffix: str) -> Path:
-    path = INBOX_DIR / f"{prefix}_{run_date}.{suffix}"
-    if not path.exists():
-        return path
-    stamp = datetime.now(TZ).strftime("%H-%M-%S")
-    return INBOX_DIR / f"{prefix}_{run_date}_rerun_{stamp}.{suffix}"
+    return allocate_output_path(INBOX_DIR, prefix, run_date, suffix, tz=TZ)
 
 
 def date_window() -> tuple[datetime, datetime, str, str]:
-    today = datetime.now(TZ).date()
-    start_day = today - timedelta(days=6)
-    start_local = datetime.combine(start_day, dt_time.min, tzinfo=TZ)
-    end_local = datetime.combine(today, dt_time.max, tzinfo=TZ)
-    start_utc = start_local.astimezone(timezone.utc)
-    end_utc = end_local.astimezone(timezone.utc)
-    return start_utc, end_utc, start_day.isoformat(), today.isoformat()
+    return compute_date_window(TZ)
 
 
 def normalize_url(url: str) -> str:
-    try:
-        parsed = urlparse(url.strip())
-        # Remove fragments and common tracking query strings while preserving the original URL separately.
-        return urlunparse((parsed.scheme.lower(), parsed.netloc.lower(), parsed.path.rstrip("/"), "", "", ""))
-    except Exception:
-        return url.strip()
+    return normalize_url_for_comparison(url)
 
 
-def gdelt_search(query: str, start_utc: datetime, end_utc: datetime, category: str) -> list[dict[str, Any]]:
-    params = {
-        "query": query,
-        "mode": "ArtList",
-        "format": "json",
-        "maxrecords": str(MAX_PER_QUERY),
-        "sort": "DateDesc",
-        "startdatetime": start_utc.strftime("%Y%m%d%H%M%S"),
-        "enddatetime": end_utc.strftime("%Y%m%d%H%M%S"),
-    }
-    for attempt in range(3):
-        try:
-            response = requests.get(GDELT_URL, params=params, headers={"User-Agent": USER_AGENT}, timeout=35)
-            response.raise_for_status()
-            payload = response.json()
-            articles = payload.get("articles", [])
-            if not isinstance(articles, list):
-                return []
-            cleaned = []
-            for article in articles:
-                if not isinstance(article, dict) or not article.get("url"):
-                    continue
-                cleaned.append({
-                    "title": str(article.get("title") or "").strip(),
-                    "url": str(article.get("url") or "").strip(),
-                    "domain": str(article.get("domain") or urlparse(str(article.get("url"))).netloc).strip(),
-                    "language": str(article.get("language") or "Unknown").strip(),
-                    "source_country": str(article.get("sourcecountry") or "Unknown").strip(),
-                    "gdelt_seen_date": str(article.get("seendate") or "").strip(),
-                    "discovery_category": category,
-                })
-            return cleaned
-        except (requests.RequestException, ValueError) as exc:
-            if attempt == 2:
-                logging.warning("GDELT sorgusu başarısız (%s): %s", category, exc)
-                return []
-            time.sleep(2 ** attempt)
-    return []
-
-
-def walk_jsonld(obj: Any, found: dict[str, Any]) -> None:
-    if isinstance(obj, dict):
-        for key in ("datePublished", "dateCreated", "headline", "name", "articleBody"):
-            if key in obj and key not in found and isinstance(obj[key], (str, int, float)):
-                found[key] = obj[key]
-        publisher = obj.get("publisher")
-        if isinstance(publisher, dict) and "publisher" not in found:
-            found["publisher"] = publisher.get("name")
-        for value in obj.values():
-            walk_jsonld(value, found)
-    elif isinstance(obj, list):
-        for item in obj:
-            walk_jsonld(item, found)
-
-
-def inspect_page(candidate: dict[str, Any]) -> dict[str, Any]:
-    result = dict(candidate)
-    result.update({
-        "page_access_status": "Not accessible",
-        "page_title": "",
-        "publisher_from_page": "",
-        "publication_date_from_page": "",
-        "page_text_excerpt": "",
-        "automated_check_note": "Not independently verified; Antigravity must inspect the original page.",
-    })
-    try:
-        response = requests.get(candidate["url"], headers={"User-Agent": USER_AGENT}, timeout=18, allow_redirects=True)
-        result["final_url"] = response.url
-        result["http_status"] = response.status_code
-        if response.status_code >= 400:
-            result["page_access_status"] = f"HTTP {response.status_code}; content not inspected"
-            return result
-        content_type = response.headers.get("Content-Type", "")
-        if "html" not in content_type.lower() and not response.text.lstrip().startswith("<"):
-            result["page_access_status"] = f"Accessible, non-HTML content ({content_type or 'unknown type'})"
-            return result
-        soup = BeautifulSoup(response.text, "html.parser")
-        title_tag = soup.find("meta", attrs={"property": "og:title"}) or soup.find("meta", attrs={"name": "twitter:title"})
-        page_title = (title_tag.get("content", "") if title_tag else "") or (soup.title.get_text(" ", strip=True) if soup.title else "")
-        site_tag = soup.find("meta", attrs={"property": "og:site_name"})
-        publisher = site_tag.get("content", "") if site_tag else ""
-        pub_date = ""
-        for attrs in (
-            {"property": "article:published_time"},
-            {"name": "datePublished"},
-            {"name": "pubdate"},
-            {"name": "date"},
-            {"property": "og:updated_time"},
-        ):
-            tag = soup.find("meta", attrs=attrs)
-            if tag and tag.get("content"):
-                pub_date = tag.get("content", "").strip()
-                break
-        jsonld_found: dict[str, Any] = {}
-        for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
-            try:
-                walk_jsonld(json.loads(script.string or script.get_text()), jsonld_found)
-            except (json.JSONDecodeError, TypeError):
-                continue
-        pub_date = pub_date or str(jsonld_found.get("datePublished") or jsonld_found.get("dateCreated") or "")
-        publisher = publisher or str(jsonld_found.get("publisher") or "")
-        page_title = page_title or str(jsonld_found.get("headline") or "")
-        for tag in soup(["script", "style", "noscript", "svg", "nav", "footer", "header", "form"]):
-            tag.decompose()
-        article = soup.find("article") or soup.find("main") or soup.body or soup
-        text = re.sub(r"\s+", " ", article.get_text(" ", strip=True)).strip()
-        result.update({
-            "page_access_status": "HTTP 200; HTML fetched (automated inspection only)",
-            "page_title": page_title[:500],
-            "publisher_from_page": publisher[:250],
-            "publication_date_from_page": pub_date[:120],
-            "page_text_excerpt": text[:PAGE_TEXT_LIMIT],
-        })
-        return result
-    except requests.RequestException as exc:
-        result["page_access_status"] = f"Request failed: {type(exc).__name__}"
-        return result
-    except Exception as exc:
-        result["page_access_status"] = f"Page parsing issue: {type(exc).__name__}"
-        return result
-
-
-def build_model_prompt(template: str, candidates: list[dict[str, Any]], start_date: str, end_date: str, run_date: str) -> str:
-    payload = []
-    for item in candidates:
-        payload.append({
-            "title_from_gdelt": item.get("title"),
-            "original_url": item.get("url"),
-            "final_url_after_redirect": item.get("final_url", ""),
-            "publisher_domain": item.get("domain"),
-            "publisher_from_page": item.get("publisher_from_page", ""),
-            "language": item.get("language"),
-            "source_country": item.get("source_country"),
-            "gdelt_seen_date_not_publication_date": item.get("gdelt_seen_date"),
-            "discovery_category": item.get("discovery_category"),
-            "page_access_status": item.get("page_access_status"),
-            "page_title": item.get("page_title"),
-            "publication_date_from_page": item.get("publication_date_from_page"),
-            "page_text_excerpt": item.get("page_text_excerpt"),
-        })
-    source_blob = json.dumps(payload, ensure_ascii=False, indent=2)
-    return (
-        template.replace("{START_DATE}", start_date)
-        .replace("{END_DATE}", end_date)
-        .replace("{RUN_DATE}", run_date)
-        .replace("{CANDIDATE_COUNT}", str(len(candidates)))
-        + "\n\n## GDELT tarafından bulunan aday kayıtlar\n"
-        + "Aşağıdaki JSON tek kaynak keşif havuzudur. JSON'da olmayan URL veya kaynak ekleme.\n\n"
-        + source_blob
+def gdelt_search(query: str, start_utc: datetime, end_utc: datetime, category: str):
+    return collect_gdelt_query(
+        query,
+        start_utc,
+        end_utc,
+        category,
+        settings=_runtime_settings(),
+        sleep_fn=lambda secs: time.sleep(secs),
     )
 
 
-def main() -> int:
-    setup_logging()
-    load_dotenv(ENV_FILE)
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key or api_key == "PASTE_YOUR_API_KEY_HERE":
-        logging.error("GEMINI_API_KEY bulunamadı. automation/.env dosyasını kontrol edin.")
-        return 2
-    if not PROMPT_FILE.exists():
-        logging.error("Prompt dosyası bulunamadı: %s", PROMPT_FILE)
+def inspect_page(candidate: dict[str, Any]) -> dict[str, Any]:
+    return inspect_page_metadata(candidate, settings=_runtime_settings())
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Gemini OSINT source discovery, checkpoint consumer & structured analyzer")
+    parser.add_argument(
+        "--input-json",
+        type=Path,
+        default=None,
+        help="Optional previously collected GDELT candidate JSON to analyze without re-querying GDELT",
+    )
+    parser.add_argument("--structured", action="store_true", help="Run Gemini through shared JSON validation & accounting engine")
+    parser.add_argument("--dry-run", action="store_true", help="Compute Gemini structured batch/cost plan offline (zero API calls)")
+    parser.add_argument("--replay-json", type=Path, default=None, help="Replay a saved Gemini structured JSON through shared validation (zero API calls)")
+    parser.add_argument("--model", type=str, default=os.getenv("GEMINI_MODEL", MODEL_DEFAULT), help="Gemini model ID")
+    parser.add_argument("--sample-size", type=int, default=0, help="Process only a deterministic sample of N candidates (0 = all)")
+    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE_DEFAULT, help="Candidates per batch in structured mode")
+    parser.add_argument("--max-tokens", type=int, default=MAX_TOKENS_DEFAULT, help="Max output tokens per batch in structured mode")
+    parser.add_argument("--max-total-cost", type=float, default=None, help="Cumulative cost ceiling in USD (defaults to pricing.json)")
+    parser.add_argument("--allow-unknown-pricing", action="store_true", help="Explicitly approve execution without verified pricing.json rates (does NOT guarantee free-tier usage)")
+    parser.add_argument("--stop-on-critical-provenance", action="store_true", help="Halt remaining structured batches on malformed JSON or URL/candidate_id provenance failure")
+    return parser.parse_args(argv)
+
+
+def build_model_prompt(template: str, candidates: list[dict[str, Any]], start_date: str, end_date: str, run_date: str) -> str:
+    return build_legacy_prompt(
+        template,
+        candidates,
+        start_date,
+        end_date,
+        run_date,
+        is_sample=False,
+        include_normalized_url=True,
+    )
+
+
+def _run_structured_mode(
+    *,
+    args: argparse.Namespace,
+    cfg: ProjectSettings,
+    template: str,
+    selected: list[dict[str, Any]],
+    total_pool_count: int,
+    is_sample: bool,
+    start_date: str,
+    end_date: str,
+    run_date: str,
+    input_label: str,
+    coverage_gaps: list[dict[str, Any]],
+    model: str,
+    api_key: str,
+    guardrails_cfg: Any,
+    pricing_map: dict[str, tuple[float, float]],
+    max_total_cost: float,
+) -> int:
+    model_slug = slugify_model(model)
+    scope_tag = "sample" if is_sample else "full"
+    prefix_base = f"gemini_{model_slug}_{scope_tag}"
+
+    provider = GeminiProvider(
+        api_key=api_key,
+        settings=cfg,
+        pricing_map=pricing_map,
+        genai_module=genai,
+        allow_env_lookup=False,
+    )
+
+    if args.dry_run:
+        plan = build_dry_run_plan(
+            template=template,
+            selected=selected,
+            start_date=start_date,
+            end_date=end_date,
+            run_date=run_date,
+            model=model,
+            batch_size=args.batch_size,
+            max_tokens=args.max_tokens,
+            max_total_cost=max_total_cost,
+            input_label=input_label,
+            provider=provider,
+            provider_name="gemini",
+            pricing_map=pricing_map,
+            allow_unknown_pricing=args.allow_unknown_pricing,
+        )
+        dryrun_out = export_dry_run_json(INBOX_DIR, f"{prefix_base}_dryrun", run_date, plan, TZ)
+        logging.info(
+            "GEMINI_DRY_RUN_READY: candidates=%d batches=%d cost_status=%s within_ceiling=%s file=%s",
+            plan["total_candidates"],
+            plan["planned_batches"],
+            plan["cost_status"],
+            plan["all_batches_fit_within_ceiling"],
+            dryrun_out,
+        )
+        return 0 if plan["all_batches_fit_within_ceiling"] else 5
+
+    if args.replay_json is not None:
+        if not args.replay_json.exists():
+            logging.error("Replay JSON dosyası bulunamadı: %s", args.replay_json)
+            return 2
+        replay_prefix = f"{prefix_base}_local_validation"
+        consolidated, audit, out_json, out_audit, out_md, exit_code = run_offline_replay_pipeline(
+            replay_json_path=args.replay_json,
+            inbox_dir=INBOX_DIR,
+            prefix_base=replay_prefix,
+            tz=TZ,
+            template=template,
+            selected=selected,
+            start_date=start_date,
+            end_date=end_date,
+            run_date=run_date,
+            model=model,
+            batch_size=args.batch_size,
+            max_tokens=args.max_tokens,
+            max_total_cost=max_total_cost,
+            mode_label="Gemini Local Replay Validation (0 API call)",
+            input_label=input_label,
+            total_pool_count=total_pool_count,
+            is_sample=is_sample,
+            provider_name="gemini",
+            pricing_map=pricing_map,
+            coverage_gaps=coverage_gaps,
+            guardrails=guardrails_cfg,
+            schema_version="gemini_osint_v3_candidate_id",
+        )
+        logging.info("GEMINI_REPLAY_DONE: accounting=%s files=(%s, %s, %s)", consolidated["accounting"]["accounting_check_passed"], out_json, out_audit, out_md)
+        return exit_code
+
+    batch_dir = allocate_batch_dir(INBOX_DIR, prefix_base, run_date, TZ)
+    consolidated, audit, exit_code = execute_batched_structured_pipeline(
+        template=template,
+        selected=selected,
+        start_date=start_date,
+        end_date=end_date,
+        run_date=run_date,
+        model=model,
+        batch_size=args.batch_size,
+        max_tokens=args.max_tokens,
+        max_total_cost=max_total_cost,
+        batch_dir=batch_dir,
+        provider=provider,
+        mode_label="Gemini Structured Safeguarded Run",
+        input_label=input_label,
+        total_pool_count=total_pool_count,
+        is_sample=is_sample,
+        stop_on_critical_provenance=args.stop_on_critical_provenance,
+        pricing_map=pricing_map,
+        allow_unknown_pricing=args.allow_unknown_pricing,
+        coverage_gaps=coverage_gaps,
+        guardrails=guardrails_cfg,
+        schema_version="gemini_osint_v3_candidate_id",
+    )
+    if exit_code == 4 and not audit.get("total_batches_executed") and "connection_error" in consolidated["meta"]["halt_reason"]:
+        shutil.rmtree(batch_dir, ignore_errors=True)
+        return 4
+
+    out_json = output_path(f"{prefix_base}_structured", run_date, "json")
+    out_audit = output_path(f"{prefix_base}_audit", run_date, "json")
+    out_md = output_path(f"{prefix_base}_raw", run_date, "md")
+    consolidated["meta"]["structured_json_file"] = str(out_json)
+    consolidated["meta"]["audit_file"] = str(out_audit)
+    consolidated["meta"]["report_file"] = str(out_md)
+    write_json_atomic(out_json, consolidated)
+    write_json_atomic(out_audit, audit)
+    write_text_atomic(out_md, render_consolidated_markdown(consolidated, audit))
+    logging.info(
+        "GEMINI_STRUCTURED_COMPLETE: accounting=%s validated=%d rejected=%d unprocessed=%d files=(%s, %s, %s)",
+        consolidated["accounting"]["accounting_check_passed"],
+        consolidated["accounting"]["validated_count"],
+        consolidated["accounting"]["rejected_or_incomplete_count"],
+        consolidated["accounting"]["unprocessed_count"],
+        out_json,
+        out_audit,
+        out_md,
+    )
+    return exit_code
+
+
+def main(argv: list[str] | None = None) -> int:
+    if argv is not None:
+        args = parse_args(argv)
+    elif sys.argv and Path(sys.argv[0]).name == Path(__file__).name:
+        args = parse_args(sys.argv[1:])
+    else:
+        args = parse_args([])
+
+    cfg = _runtime_settings()
+    _, redactor = setup_logging()
+
+    try:
+        active_searches, guardrails_cfg, pricing_cfg = validate_all_configs(cfg.config_dir)
+    except ConfigValidationError as exc:
+        logging.error("Yapılandırma doğrulama hatası: %s", exc)
         return 2
 
-    start_utc, end_utc, start_date, end_date = date_window()
-    run_date = end_date
+    pricing_map = dict(pricing_cfg.model_pricing_per_m)
+    max_total_cost = float(args.max_total_cost) if args.max_total_cost is not None else resolve_default_max_total_cost(cfg, pricing_cfg)
+    is_offline_action = bool(args.dry_run or args.replay_json is not None)
+
+    api_key = ""
+    if not is_offline_action:
+        api_key = load_env_secret("GEMINI_API_KEY", env_file=cfg.env_file, load_dotenv_fn=load_dotenv)
+        if api_key:
+            redactor.add_secret(api_key)
+        if not api_key:
+            logging.error("GEMINI_API_KEY bulunamadı. automation/.env dosyasını kontrol edin.")
+            return 2
+
+    if not cfg.prompt_file.exists():
+        logging.error("Prompt dosyası bulunamadı: %s", cfg.prompt_file)
+        return 2
+
+    cfg.gemini_inbox_dir.mkdir(parents=True, exist_ok=True)
     INBOX_DIR.mkdir(parents=True, exist_ok=True)
-    template = PROMPT_FILE.read_text(encoding="utf-8")
-    model = os.getenv("GEMINI_MODEL", MODEL_DEFAULT).strip() or MODEL_DEFAULT
+    template = cfg.prompt_file.read_text(encoding="utf-8")
+    model = (args.model or MODEL_DEFAULT).strip() or MODEL_DEFAULT
 
-    logging.info("Ücretsiz kaynak keşif akışı başlatılıyor. Model: %s", model)
-    logging.info("Araştırma dönemi: %s – %s (Türkiye takvim günleri)", start_date, end_date)
-    logging.info("1/3: GDELT üzerinden çok dilli haber adayları aranıyor.")
+    coverage_gaps: list[dict[str, Any]] = []
+    explicit_sample_mode: bool | None = None
+    total_pool_count = 0
+    input_label = "live_gdelt"
 
-    collected: dict[str, dict[str, Any]] = {}
-    for category, query in SEARCHES:
-        found = gdelt_search(query, start_utc, end_utc, category)
-        logging.info("%s sorgusu: %d aday", category, len(found))
-        for item in found:
-            key = normalize_url(item["url"])
-            if key and key not in collected:
-                collected[key] = item
-        time.sleep(0.8)
+    if args.input_json is not None:
+        if not args.input_json.exists():
+            logging.error("Girdi JSON dosyası bulunamadı: %s", args.input_json)
+            return 2
+        try:
+            ctx = extract_checkpoint_context(args.input_json, TZ)
+        except Exception as exc:
+            logging.error("Girdi JSON okunamadı (%s): %s", args.input_json, exc)
+            return 2
+        inspected = ctx["candidates"]
+        if not inspected:
+            logging.error("Girdi JSON içinde işlenecek aday bulunamadı.")
+            return 3
+        run_date = ctx["run_date"]
+        start_date = ctx["start_date"]
+        end_date = ctx["end_date"]
+        total_pool_count = ctx["total_pool_count"]
+        explicit_sample_mode = ctx["explicit_sample_mode"]
+        coverage_gaps = list(ctx["coverage_gaps"])
+        input_label = str(args.input_json)
+        logging.info("Önceden toplanan JSON yükleniyor (GDELT atlandı): %s (%d aday)", args.input_json, len(inspected))
+    else:
+        if is_offline_action:
+            logging.error("--dry-run ve --replay-json yerel --input-json gerektirir.")
+            return 2
 
-    candidates = list(collected.values())[:MAX_UNIQUE_CANDIDATES]
-    if not candidates:
-        logging.error("GDELT bu tarih aralığı ve sorgular için aday döndürmedi. Gemini çağrılmadı.")
-        return 3
-    logging.info("Toplam benzersiz aday: %d", len(candidates))
+        start_utc, end_utc, start_date, end_date = date_window()
+        run_date = end_date
+        searches_to_run = SEARCHES if len(SEARCHES) != len(active_searches) or SEARCHES != list(active_searches) else list(active_searches)
 
-    logging.info("2/3: İlk %d aday sayfası otomatik olarak kontrol ediliyor.", min(MAX_PAGES_TO_INSPECT, len(candidates)))
-    inspected: list[dict[str, Any]] = []
-    for index, item in enumerate(candidates[:MAX_PAGES_TO_INSPECT], start=1):
-        inspected.append(inspect_page(item))
-        if index % 10 == 0:
-            logging.info("Sayfa kontrolü: %d/%d", index, min(MAX_PAGES_TO_INSPECT, len(candidates)))
-        time.sleep(0.2)
-    inspected.extend(candidates[MAX_PAGES_TO_INSPECT:])
+        logging.info("Ücretsiz kaynak keşif akışı başlatılıyor. Model: %s", model)
+        logging.info("Araştırma dönemi: %s – %s (Türkiye takvim günleri)", start_date, end_date)
+        logging.info("1/3: GDELT üzerinden çok dilli haber adayları aranıyor.")
 
-    candidates_file = output_path("gdelt_candidates", run_date, "json")
-    candidates_file.write_text(json.dumps({
-        "run_date": run_date,
-        "research_window": {"start": start_date, "end": end_date, "inclusive": True},
-        "discovery_source": "GDELT DOC 2.0 API",
-        "note": "GDELT is a discovery index, not a comprehensive or authoritative source register. Page checks are automated and do not prove factual accuracy.",
-        "candidates": inspected,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
-    logging.info("Ham aday envanteri kaydedildi: %s", candidates_file)
+        collection = collect_gdelt_categories(
+            searches_to_run,
+            start_utc,
+            end_utc,
+            settings=cfg,
+            sleep_fn=lambda secs: time.sleep(secs),
+            query_fn=gdelt_search,
+        )
+        for diag in collection.diagnostics:
+            logging.info("%s sorgusu: %d aday (%s)", diag.category, diag.returned_count, diag.status)
+
+        candidates = collection.candidates
+        if not candidates:
+            if collection.all_queries_failed:
+                logging.error("Tüm GDELT sorguları başarısız oldu (%d kapsam boşluğu). Gemini çağrılmadı.", len(collection.coverage_gaps))
+            else:
+                logging.error("GDELT bu tarih aralığı ve sorgular için aday döndürmedi. Gemini çağrılmadı.")
+            return 3
+        logging.info("Toplam benzersiz aday: %d", len(candidates))
+
+        coverage_gaps = list(collection.coverage_gaps)
+        inspect_limit = min(cfg.max_pages_to_inspect, len(candidates))
+        logging.info("2/3: İlk %d aday sayfası otomatik olarak kontrol ediliyor.", inspect_limit)
+        inspected = enrich_candidates(
+            candidates,
+            settings=cfg,
+            max_pages=cfg.max_pages_to_inspect,
+            inspect_fn=inspect_page,
+            sleep_fn=lambda secs: time.sleep(secs),
+        )
+
+        checkpoint_payload = build_checkpoint_payload(
+            candidates=inspected,
+            collection=collection,
+            run_date=run_date,
+            start_date=start_date,
+            end_date=end_date,
+            settings=cfg,
+            sample_mode=False,
+        )
+        candidates_file = output_path("gdelt_candidates", run_date, "json")
+        try:
+            write_json_atomic(candidates_file, checkpoint_payload)
+        except Exception as exc:
+            log_exception_redacted(logging.getLogger(__name__), f"Ham aday checkpoint dosyası yazılamadı; Gemini çağrılmadı: {exc}", exc, secrets=[api_key])
+            return 4
+        logging.info("Ham aday envanteri kaydedildi: %s", candidates_file)
+        total_pool_count = len(inspected)
+        explicit_sample_mode = False
+        input_label = str(candidates_file)
+
+    inspected = assign_candidate_ids(inspected)
+    if args.sample_size > 0 and args.sample_size < len(inspected):
+        is_sample = True
+        selected = select_stratified_sample(inspected, args.sample_size)
+    else:
+        is_sample = bool(explicit_sample_mode) if explicit_sample_mode is not None else False
+        selected = inspected
+
+    if args.structured or args.dry_run or args.replay_json is not None:
+        return _run_structured_mode(
+            args=args,
+            cfg=cfg,
+            template=template,
+            selected=selected,
+            total_pool_count=total_pool_count or len(inspected),
+            is_sample=is_sample,
+            start_date=start_date,
+            end_date=end_date,
+            run_date=run_date,
+            input_label=input_label,
+            coverage_gaps=coverage_gaps,
+            model=model,
+            api_key=api_key,
+            guardrails_cfg=guardrails_cfg,
+            pricing_map=pricing_map,
+            max_total_cost=max_total_cost,
+        )
 
     logging.info("3/3: Gemini Free Tier modeli adayları tez odağına göre sınıflandırıyor.")
-    prompt = build_model_prompt(template, inspected, start_date, end_date, run_date)
-    try:
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(model=model, contents=prompt)
-        report = (response.text or "").strip()
-        if not report:
-            raise RuntimeError("Gemini boş yanıt döndürdü.")
-        report_file = output_path("gemini_raw", run_date, "md")
-        header = (
-            "# Gemini Free-Tier OSINT Source Discovery\n\n"
-            f"- Çalıştırma tarihi: {run_date}\n"
-            f"- Araştırma penceresi: {start_date} – {end_date} (dahil)\n"
-            f"- Model: `{model}`\n"
-            f"- Aday sayısı: {len(inspected)}\n"
-            f"- Kaynak keşif altyapısı: GDELT DOC 2.0 API\n\n"
-            "> **Yöntem sınırı:** Bu çıktı GDELT indeksindeki haber adaylarının otomatik keşfi ve Gemini ile ön sınıflandırılmasıdır. Deep Research değildir. GDELT tüm resmî belgeleri veya haberleri kapsamaz. Otomatik HTTP sayfa kontrolü, kaynağın iddialarının doğruluğunu kanıtlamaz. Antigravity her seçili orijinal kaynağı ayrıca açıp incelemelidir.\n\n---\n\n"
+    prompt = build_model_prompt(template, selected, start_date, end_date, run_date)
+    provider = GeminiProvider(
+        api_key=api_key,
+        settings=cfg,
+        pricing_map=pricing_map,
+        genai_module=genai,
+        allow_env_lookup=False,
+    )
+    resp = provider.complete(
+        ProviderRequest(
+            model=model,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=args.max_tokens,
+            structured=False,
         )
-        report_file.write_text(header + report + "\n", encoding="utf-8")
-        logging.info("Gemini raporu kaydedildi: %s", report_file)
-        logging.info("İşlem tamamlandı. Antigravity'nin bağımsız kaynak doğrulaması henüz yapılmadı.")
-        return 0
-    except Exception as exc:
-        logging.exception("Gemini analiz çağrısı başarısız: %s", exc)
+    )
+    if not resp.ok:
+        exc_obj = resp.raw_metadata.get("exception")
+        if isinstance(exc_obj, BaseException):
+            log_exception_redacted(
+                logging.getLogger(__name__),
+                f"Gemini analiz çağrısı başarısız: {exc_obj}",
+                exc_obj,
+                secrets=[api_key],
+            )
+        else:
+            logging.error("Gemini analiz çağrısı başarısız: %s", resp.error)
         return 4
+
+    report_file = output_path("gemini_raw", run_date, "md")
+    full_report = render_gemini_legacy_markdown(
+        resp.raw_text,
+        run_date=run_date,
+        start_date=start_date,
+        end_date=end_date,
+        model=model,
+        candidate_count=len(selected),
+    )
+    write_text_atomic(report_file, full_report)
+    logging.info("Gemini raporu kaydedildi: %s", report_file)
+    logging.info("İşlem tamamlandı. Antigravity'nin bağımsız kaynak doğrulaması henüz yapılmadı.")
+    return 0
 
 
 if __name__ == "__main__":

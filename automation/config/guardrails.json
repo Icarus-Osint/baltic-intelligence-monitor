@@ -1,0 +1,118 @@
+{
+  "schema_version": "1.0",
+  "description": "Research integrity guardrails, allowed verification/relevance enums, and domain classification patterns.",
+  "factual_claim_verification_default": "Pending Antigravity primary inspection",
+  "allowed_source_types": [
+    "News Article",
+    "Opinion/Commentary",
+    "Government/Official Document",
+    "Academic Publication",
+    "Think Tank Report"
+  ],
+  "allowed_page_access_statuses": [
+    "Partially verified",
+    "Not verified"
+  ],
+  "allowed_relevance_tiers": [
+    "Direct",
+    "Indirect",
+    "Background",
+    "Irrelevant"
+  ],
+  "relevance_tier_labels_tr": {
+    "Direct": "Doğrudan",
+    "Indirect": "Dolaylı",
+    "Background": "Arka plan",
+    "Irrelevant": "İlgisiz"
+  },
+  "required_substantive_fields": [
+    "candidate_id",
+    "source_type",
+    "content_summary",
+    "thesis_relevance",
+    "reliability_notes"
+  ],
+  "required_substantive_fields_legacy": [
+    "original_url",
+    "source_type",
+    "content_summary",
+    "thesis_relevance",
+    "reliability_notes"
+  ],
+  "required_top_fields": [
+    "executive_summary",
+    "records",
+    "research_questions",
+    "official_document_gap_note",
+    "verification_priorities"
+  ],
+  "known_non_official_domains": [
+    "taz.de",
+    "juancole.com",
+    "444.hu",
+    "kurierwilenski.lt",
+    "news.day.az",
+    "yle.fi",
+    "vesti.ru",
+    "glavcom.ua",
+    "statuspress.com.ua",
+    "delfi.ee",
+    "delfi.lv",
+    "delfi.lt",
+    "lrt.lt",
+    "lsm.lv",
+    "err.ee",
+    "tvnet.lv",
+    "postimees.ee"
+  ],
+  "geographic_grounding": {
+    "canonical_aliases": {
+      "estonia": [
+        "estonia",
+        "estonya",
+        "estland",
+        "eesti",
+        "igaunija",
+        "estija",
+        "estonsko",
+        "estónsko",
+        "эстония",
+        "естонія"
+      ],
+      "latvia": [
+        "latvia",
+        "letonya",
+        "lettland",
+        "latvija",
+        "läti",
+        "lotyšsko",
+        "łotwa",
+        "латвия",
+        "латвія"
+      ],
+      "lithuania": [
+        "lithuania",
+        "litvanya",
+        "litauen",
+        "leedu",
+        "lietava",
+        "lietuva",
+        "litva",
+        "litwa",
+        "литва"
+      ]
+    },
+    "evidence_patterns": {
+      "estonia": "(?<!\\w)(?:estoni\\w*|estonya\\w*|estland\\w*|estnisch\\w*|eest[il]\\w*|igaun(?:ij\\w*|i\\b|u\\b|is\\b|iet\\w*)|estij\\w*|est[oó]nsk\\w*|estońsk\\w*|tallinn?\\w*|tartu\\w*|narv(?:a|as|ai|au|e|es|u|us|ā|ī|ū)?(?=\\W|$)|ida-?viru\\w*|riigikog\\w*|эстон\\w*|таллин\\w*|нарв\\w*|естон\\w*|таллінн\\w*)",
+      "latvia": "(?<!\\w)(?:latvi\\w*|latvij\\w*|latvieš\\w*|letony\\w*|letonca\\w*|lettland\\w*|lettisch\\w*|lät[il]\\w*|łotw\\w*|łotewsk\\w*|lotyš\\w*|rīg\\w*|riik[ae]\\w*|riia\\w*|ryg(?:a|os|ai|ą|oje)\\b|riga\\w*|daugavpil\\w*|saeim\\w*|латв\\w*|латыш\\w*|латві\\w*|латиш\\w*|риг(?:а|е|и|у|ой)\\b)",
+      "lithuania": "(?<!\\w)(?:lithuan\\w*|lietuv\\w*|lietav\\w*|litvany\\w*|litau\\w*|leed[u]\\w*|litw\\w*|litewsk\\w*|litv[aoey]\\w*|litevsk\\w*|litovsk\\w*|vilni\\w*|viļņ\\w*|wiln\\w*|kaun\\w*|klaip[eė]d\\w*|kaliningrad\\w*|литв\\w*|литов\\w*|вильнюс\\w*|вільнюс\\w*|калининград\\w*|калінінград\\w*)"
+    }
+  },
+  "patterns": {
+    "official_institution_domain_re": "(\\.gov(\\.|$)|\\.mil(\\.|$)|europa\\.eu$|nato\\.int$|osce\\.org$|coe\\.int$|un\\.org$|riigikogu\\.ee$|riigiteataja\\.ee$|eesti\\.ee$|valitsus\\.ee$|vm\\.ee$|kul\\.ee$|hm\\.ee$|saeima\\.lv$|likumi\\.lv$|president\\.(ee|lv|lt)$|lrs\\.lt$|parliament\\.|bundestag\\.de$|congress\\.gov$)",
+    "estonia_latvia_evidence_re": "(?<!\\w)(?:estoni\\w*|estonya\\w*|estland\\w*|estnisch\\w*|eest[il]\\w*|igaun(?:ij\\w*|i\\b|u\\b|is\\b|iet\\w*)|estij\\w*|est[oó]nsk\\w*|estońsk\\w*|tallinn?\\w*|narv(?:a|as|ai|au|e|es|u|us|ā|ī|ū)?(?=\\W|$)|ida-?viru\\w*|riigikog\\w*|эстон\\w*|таллин\\w*|нарв\\w*|естон\\w*|таллінн\\w*|latvi\\w*|latvij\\w*|latvieš\\w*|letony\\w*|letonca\\w*|lettland\\w*|lettisch\\w*|lät[il]\\w*|łotw\\w*|łotewsk\\w*|lotyš\\w*|rīg\\w*|riik[ae]\\w*|riia\\w*|riga\\w*|daugavpil\\w*|saeim\\w*|латв\\w*|латыш\\w*|латві\\w*|латиш\\w*|риг(?:а|е|и|у|ой)\\b)",
+    "derussification_policy_evidence_re": "(de-?russif\\w*|entrussifizier\\w*|russif\\w*|de-?rusifikasyon|ruslaştırma|russian[- ]?speak\\w*|russophon\\w*|russian minorit\\w*|rusça konuş\\w*|rus azınl\\w*|krievvalod\\w*|venekeel\\w*|vene keel\\w*|русскоязыч\\w*|дерусификац\\w*|русификац\\w*|(?:русск\\w*[^.?!]{0,35}латышск\\w*|латышск\\w*[^.?!]{0,35}русск\\w*|русск\\w*[^.?!]{0,35}эстонск\\w*|эстонск\\w*[^.?!]{0,35}русск\\w*)|государственн\\w*\\s+язык\\w*|языков\\w*\\s+(?:политик\\w*|реформ\\w*|закон\\w*|переход\\w*)|образовательн\\w*\\s+реформ\\w*|русск\\w*\\s+школ\\w*|национальн\\w*\\s+меньшинств\\w*|неграждан\\w*|гражданств\\w*\\s+(?:латви\\w*|эстони\\w*|закон\\w*|лиц\\w*)|депутат\\w*\\s+(?:латви\\w*|эстони\\w*|сейм\\w*|рийгиког\\w*)|парламент\\w*\\s+(?:латви\\w*|эстони\\w*)|запрет\\w*\\s+(?:вещан\\w*|телеканал\\w*|российск\\w*\\s+(?:сми|канал\\w*))|памятник\\w*|советск\\w*\\s+памятник\\w*|language (?:law|policy|reform|transition)|state language|official language|bilingual education|russian[- ]?language school\\w*|valsts valod\\w*|valodas\\s+politik\\w*|riigikeel\\w*|keelepoliitik\\w*|eestikeel\\w*|latviešu valod\\w*|izglītīb\\w*\\s+reform\\w*|haridusreform\\w*|pilsonīb\\w*|kodakondsus\\w*|mazākumtautīb\\w*|vähemusrahvus\\w*|dil politik\\w*|resm[iî] dil|eğitim reform\\w*|okul dil\\w*|minority[- ]rights|citizenship (?:law|policy|reform|bill)|non-citizen\\w*|nepilsoņ\\w*|stateless|residence permit\\w*|vatandaşlık|vatansız|ikamet izn\\w*|russian media|broadcast ban|tv channel ban|media regulat\\w*|yayın yasağ\\w*|soviet monument\\w*|bronze soldier|pushkin|puschkin|denkm[aä]l\\w*|sovyet anıt\\w*|heykel\\w*|orthodox church|moscow patriarchate|kilise yasa\\w*|patrikhane|parliament(?:ary)?\\s+(?:decision|debate|bill|law|vote)|government\\s+(?:decision|decree|bill|policy)|domestic polit\\w*|internal crisis response|iç siyaset\\w*)",
+    "comparative_context_evidence_re": "(lithuan\\w*|lietuv\\w*|litvany\\w*|litau\\w*|lituani\\w*|litw\\w*|litewsk\\w*|litovsk\\w*|leed[u]\\w*|vilni\\w*|viļņ\\w*|wiln\\w*|литв\\w*|литов\\w*|вильнюс\\w*|kaliningrad\\w*|калининград\\w*|baltic\\w*|baltık\\w*|bałty\\w*|baltijos|de-?russif\\w*|minorit\\w*|azınl\\w*|mniejszoś\\w*|mazākumtautīb\\w*|vähemusrahvus\\w*|меньшинств\\w*)",
+    "inaccessible_claim_re": "(sayfa içeriğine.*erişil|içeriğe.*erişil|otomatik erişilemedi|yalnızca gdelt başlığ|sadece başlık mevcut|sayfa metni yok|sayfa açılmadı|content not inspected|could not be accessed|inaccessible|headline[- ]only)"
+  }
+}

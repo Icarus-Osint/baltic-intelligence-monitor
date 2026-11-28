@@ -1,0 +1,5 @@
+# Optional Gemini SDK Support (includes core requirements)
+# Tested compatible baseline:
+#   google-genai==3.6.1
+-r requirements-core.txt
+google-genai>=1.0.0

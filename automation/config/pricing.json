@@ -1,0 +1,12 @@
+{
+  "schema_version": "1.0",
+  "description": "Published Paid Tier list pricing (USD per 1M input/output tokens, including Gemini thinking tokens) and default cost ceiling (no credentials). Gemini source: ai.google.dev/gemini-api/docs/pricing (verified 2026-11-28).",
+  "default_max_total_cost_usd": 0.10,
+  "model_pricing_per_m": {
+    "ministral-3b-latest": [0.10, 0.10],
+    "ministral-8b-latest": [0.15, 0.15],
+    "ministral-14b-latest": [0.20, 0.20],
+    "mistral-small-latest": [0.15, 0.60],
+    "gemini-3.1-flash-lite": [0.25, 1.50]
+  }
+}
