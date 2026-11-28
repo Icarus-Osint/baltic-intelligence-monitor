@@ -15,7 +15,13 @@ from osint_agent.config import load_settings
 from osint_agent.providers.base import ProviderRequest
 from osint_agent.providers.gemini import GeminiProvider
 from osint_agent.providers.mistral import MistralProvider
-from tests.helpers import AUTOMATION_DIR, DISCOVERY_PROMPT_MD, GDELT_2026_11_22, OfflineTestCase
+from tests.helpers import (
+    AUTOMATION_DIR,
+    DISCOVERY_PROMPT_MD,
+    GDELT_2026_11_22,
+    OfflineTestCase,
+    build_stub_genai_types,
+)
 
 
 def _run_py_probe(code: str) -> subprocess.CompletedProcess[str]:
@@ -234,7 +240,10 @@ class ProvidersAndIndependenceTests(OfflineTestCase):
         self.assertIsNone(dry_plan["total_worst_case_cost_usd"])
 
     def test_exception_redaction_and_zero_retries_for_both_providers(self) -> None:
-        from google.genai import types as genai_types
+        try:
+            from google.genai import types as genai_types
+        except ImportError:
+            genai_types = build_stub_genai_types()
 
         settings = load_settings(AUTOMATION_DIR)
         g_secret = "SECRET_GEMINI_XYZ_001"
@@ -322,7 +331,10 @@ class ProvidersAndIndependenceTests(OfflineTestCase):
         self.assertEqual(mr.call_count, 1)
 
     def test_gemini_verified_pricing_and_thinking_tokens_billed(self) -> None:
-        from google.genai import types as genai_types
+        try:
+            from google.genai import types as genai_types
+        except ImportError:
+            genai_types = build_stub_genai_types()
         from osint_agent.config_loader import load_pricing_config
 
         pricing_cfg = load_pricing_config(AUTOMATION_DIR / "config")

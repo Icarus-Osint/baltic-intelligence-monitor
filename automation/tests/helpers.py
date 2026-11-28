@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -58,6 +59,23 @@ def _blocked_network(*_args, **_kwargs):
     raise RuntimeError("OFFLINE_GUARD: Live network access is blocked during offline regression tests.")
 
 
+def build_stub_genai_types() -> SimpleNamespace:
+    """Provide minimal google.genai.types stubs for core-only environments."""
+    return SimpleNamespace(
+        HttpRetryOptions=lambda **kw: SimpleNamespace(**kw),
+        HttpOptions=lambda **kw: SimpleNamespace(**kw),
+        GenerateContentConfig=lambda **kw: SimpleNamespace(**kw),
+    )
+
+
+def build_stub_genai_module() -> SimpleNamespace:
+    """Provide a minimal google.genai module stub when optional Gemini SDK is absent."""
+    return SimpleNamespace(
+        Client=mock.MagicMock(),
+        types=build_stub_genai_types(),
+    )
+
+
 def _clear_root_loggers() -> None:
     logging.shutdown()
     root_logger = logging.getLogger()
@@ -84,9 +102,16 @@ class OfflineTestCase(unittest.TestCase):
         self._conn_patch = mock.patch.object(socket, "create_connection", side_effect=_blocked_network)
         self._sock_patch.start()
         self._conn_patch.start()
+        rg_mod = sys.modules.get("run_gemini_research")
+        self._rg_genai_patch = None
+        if rg_mod is not None and getattr(rg_mod, "genai", None) is None:
+            self._rg_genai_patch = mock.patch.object(rg_mod, "genai", build_stub_genai_module())
+            self._rg_genai_patch.start()
 
     def tearDown(self) -> None:
         _clear_root_loggers()
+        if getattr(self, "_rg_genai_patch", None) is not None:
+            self._rg_genai_patch.stop()
         self._conn_patch.stop()
         self._sock_patch.stop()
         if self._prev_budget_dir is None:
