@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import logging
 import re
+import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from ..budget_ledger import BILLING_DISCLAIMER, BudgetLedgerIntegrityError, WeeklyBudgetLedger
 from ..config import ProjectSettings, allocate_output_path, load_settings
 from ..config_loader import GuardrailsConfig, PricingConfig, load_pricing_config
 from ..export.json_exporter import allocate_batch_dir, export_raw_batch_json, write_json_atomic
@@ -323,6 +325,7 @@ def build_dry_run_plan(
     provider_name: str = "mistral",
     pricing_map: Mapping[str, tuple[float, float]] | None = None,
     allow_unknown_pricing: bool = False,
+    budget_ledger: WeeklyBudgetLedger | None = None,
 ) -> dict[str, Any]:
     """Build zero-API-call batch plan and enforce strict budget / unknown-pricing visibility."""
     eff_provider = (getattr(provider, "name", "") or provider_name or "mistral").strip().lower()
@@ -378,7 +381,42 @@ def build_dry_run_plan(
         fits_ceiling = bool(allow_unknown_pricing)
         cost_status = "unknown_pricing_approved" if allow_unknown_pricing else "unknown_pricing_blocked"
 
-    return {
+    weekly_budget_context: dict[str, Any] | None = None
+    if budget_ledger is not None:
+        try:
+            wsum = budget_ledger.summarize_week(provider=eff_provider)
+            prior_comm = float(wsum["conservative_committed_usd"])
+            rem_cap = round(max(0.0, float(max_total_cost) - prior_comm), 8)
+            fits_weekly = (
+                False
+                if (wsum["unbounded_spend"] or total_worst_cost is None)
+                else round(prior_comm + float(total_worst_cost), 8) <= round(float(max_total_cost), 8)
+            )
+            if wsum["unbounded_spend"] or (total_worst_cost is not None and not fits_weekly):
+                fits_ceiling = False
+            weekly_budget_context = {
+                "ledger_healthy": True,
+                "week_key": wsum["week_key"],
+                "week_start": wsum["week_start"],
+                "week_end": wsum["week_end"],
+                "prior_calculated_spent_usd": wsum["calculated_spent_usd"],
+                "prior_uncertain_reserved_usd": wsum["uncertain_reserved_usd"],
+                "prior_conservative_committed_usd": prior_comm,
+                "unbounded_prior_spend": wsum["unbounded_spend"],
+                "remaining_weekly_budget_usd": rem_cap,
+                "fits_within_weekly_budget": fits_weekly,
+                "ledger_path": wsum["ledger_path"],
+            }
+        except BudgetLedgerIntegrityError as exc:
+            fits_ceiling = False
+            weekly_budget_context = {
+                "ledger_healthy": False,
+                "error": str(exc),
+                "fits_within_weekly_budget": False,
+                "ledger_path": str(budget_ledger.ledger_path),
+            }
+
+    plan_payload: dict[str, Any] = {
         "mode": "dry_run_no_api_call",
         "execution_mode": "offline_dry_run",
         "provider": eff_provider,
@@ -393,6 +431,7 @@ def build_dry_run_plan(
             if allow_unknown_pricing
             else ""
         ),
+        "billing_disclaimer": BILLING_DISCLAIMER,
         "total_candidates": len(selected),
         "batch_size": batch_size,
         "planned_batches": planned,
@@ -404,6 +443,9 @@ def build_dry_run_plan(
         "all_batches_fit_within_ceiling": fits_ceiling,
         "batches": batch_estimates,
     }
+    if weekly_budget_context is not None:
+        plan_payload["weekly_budget_context"] = weekly_budget_context
+    return plan_payload
 
 
 def _invoke_legacy_completion(
@@ -567,6 +609,9 @@ def execute_batched_structured_pipeline(
     coverage_gaps: list[dict[str, Any]] | None = None,
     guardrails: GuardrailsConfig | None = None,
     schema_version: str | None = None,
+    budget_ledger: WeeklyBudgetLedger | None = None,
+    weekly_budget_cap_usd: float | None = None,
+    run_id: str = "",
 ) -> tuple[dict[str, Any], dict[str, Any], int]:
     """Process candidates sequentially in batches with strict cost ceiling, raw saving & zero-discard accounting."""
     if provider is None and completion_fn is None:
@@ -603,6 +648,8 @@ def execute_batched_structured_pipeline(
     fabricated_outputs: list[dict[str, Any]] = []
     halt_reason = ""
     exit_code = 0
+    eff_weekly_cap = float(max_total_cost if weekly_budget_cap_usd is None else min(max_total_cost, weekly_budget_cap_usd))
+    eff_run_id = run_id or uuid.uuid4().hex
 
     for idx, batch_cands in enumerate(batches, start=1):
         messages = build_structured_messages(
@@ -628,20 +675,52 @@ def execute_batched_structured_pipeline(
             exit_code = 5
             break
 
-        if provider is not None:
-            resp = provider.complete(
-                ProviderRequest(
-                    model=model,
-                    messages=messages,
-                    max_tokens=max_tokens,
-                    structured=True,
+        ledger_entry_id: str | None = None
+        if budget_ledger is not None and not is_offline_replay:
+            ledger_entry_id, halt_reason = budget_ledger.check_and_reserve_batch(
+                provider=eff_provider,
+                model=model,
+                max_tokens=max_tokens,
+                structured=True,
+                candidates=batch_cands,
+                batch_index=idx,
+                batch_worst_cost=batch_worst_cost,
+                weekly_cap_usd=eff_weekly_cap,
+                allow_unknown_pricing=allow_unknown_pricing,
+                run_id=eff_run_id,
+            )
+            if halt_reason:
+                logging.error("Haftalik butce/tekrar gonderim korumasi devrede (%s). Kalan partiler durduruldu.", halt_reason)
+                _mark_remaining_unprocessed(batches, idx - 1, halt_reason, unprocessed_batches, unprocessed_records, guardrails)
+                exit_code = 5
+                break
+
+        try:
+            if provider is not None:
+                resp = provider.complete(
+                    ProviderRequest(
+                        model=model,
+                        messages=messages,
+                        max_tokens=max_tokens,
+                        structured=True,
+                    )
                 )
-            )
-        else:
-            assert completion_fn is not None
-            resp = _invoke_legacy_completion(
-                completion_fn, messages, idx, batch_cands, model, eff_provider, eff_pricing
-            )
+            else:
+                assert completion_fn is not None
+                resp = _invoke_legacy_completion(
+                    completion_fn, messages, idx, batch_cands, model, eff_provider, eff_pricing
+                )
+        except Exception as exc:
+            if ledger_entry_id is not None and budget_ledger is not None:
+                budget_ledger.finalize_batch_entry(
+                    ledger_entry_id,
+                    resp=None,
+                    unexpected_error=f"{type(exc).__name__}:{exc}",
+                )
+            raise
+
+        if ledger_entry_id is not None and budget_ledger is not None:
+            budget_ledger.finalize_batch_entry(ledger_entry_id, resp=resp)
 
         if not resp.ok:
             status_val = 0 if resp.http_status is None else int(resp.http_status)
@@ -832,12 +911,30 @@ def execute_batched_structured_pipeline(
         "cost_status": cost_status,
         "estimated_cost_usd": out_cost,
         "max_total_cost_usd": max_total_cost,
+        "billing_disclaimer": BILLING_DISCLAIMER,
         "retry_policy": "zero_automatic_retries",
         "halt_reason": halt_reason,
         "input_file": input_label,
         "raw_batch_dir": str(batch_dir),
         "coverage_gaps": list(coverage_gaps or []),
     }
+    if budget_ledger is not None and not is_offline_replay:
+        try:
+            wsum_after = budget_ledger.summarize_week(provider=eff_provider)
+            meta_info["weekly_budget_status"] = {
+                "week_key": wsum_after["week_key"],
+                "week_start": wsum_after["week_start"],
+                "week_end": wsum_after["week_end"],
+                "weekly_cap_usd": eff_weekly_cap,
+                "calculated_spent_usd": wsum_after["calculated_spent_usd"],
+                "uncertain_reserved_usd": wsum_after["uncertain_reserved_usd"],
+                "conservative_committed_usd": wsum_after["conservative_committed_usd"],
+                "unbounded_spend": wsum_after["unbounded_spend"],
+                "entry_count": wsum_after["entry_count"],
+                "ledger_path": wsum_after["ledger_path"],
+            }
+        except BudgetLedgerIntegrityError as exc:
+            meta_info["weekly_budget_status"] = {"ledger_healthy": False, "error": str(exc)}
 
     consolidated, consolidated_audit = synthesize_consolidated_output(
         selected,

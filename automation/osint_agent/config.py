@@ -208,3 +208,51 @@ def allocate_output_path(
         candidate = target_dir / f"{prefix}_{run_date}_rerun_{stamp}_{counter}.{suffix}"
         counter += 1
     return candidate
+
+
+def build_mistral_production_profile(
+    settings: ProjectSettings,
+    default_max_total_cost: float | None = None,
+) -> dict[str, object]:
+    """Return the single canonical Mistral-only operational production profile."""
+    max_cost = float(
+        settings.mistral_max_total_cost_default
+        if default_max_total_cost is None
+        else default_max_total_cost
+    )
+    model = settings.mistral_model_default
+    batch_size = int(settings.mistral_batch_size_default)
+    max_tokens = int(settings.mistral_max_tokens_default)
+    max_cost_str = f"{max_cost:.2f}"
+    base_flags = [
+        "--structured",
+        "--model",
+        model,
+        "--batch-size",
+        str(batch_size),
+        "--max-tokens",
+        str(max_tokens),
+        "--max-total-cost",
+        max_cost_str,
+        "--stop-on-critical-provenance",
+    ]
+    cli_flags = ["--live-gdelt", *base_flags]
+    dry_run_flags = ["--dry-run", *base_flags]
+    return {
+        "provider": "mistral",
+        "model": model,
+        "structured": True,
+        "batch_size": batch_size,
+        "max_tokens": max_tokens,
+        "max_total_cost": max_cost,
+        "stop_on_critical_provenance": True,
+        "live_gdelt": True,
+        "max_retries": int(settings.mistral_max_retries),
+        "provider_fallback": "none",
+        "task_name": "OSINT Mistral Weekly Research",
+        "legacy_gemini_task_name": "OSINT Gemini Weekly Research",
+        "cli_flags": cli_flags,
+        "cli_flags_str": " ".join(cli_flags),
+        "dry_run_flags": dry_run_flags,
+        "dry_run_flags_str": " ".join(dry_run_flags),
+    }

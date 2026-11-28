@@ -1,0 +1,85 @@
+name: Offline OSINT Verification CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  offline-regression:
+    name: Offline Tests & Self-Test (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+        python-version:
+          - "3.12"
+          - "3.13"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install core dependencies only (zero Gemini SDK)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r automation/requirements-core.txt
+
+      - name: Verify clean offline environment (no .env, no Gemini SDK, no secrets)
+        shell: bash
+        env:
+          MISTRAL_API_KEY: ""
+          GEMINI_API_KEY: ""
+          GOOGLE_API_KEY: ""
+        run: |
+          if [ -e "automation/.env" ]; then
+            echo "ERROR: automation/.env must never exist in repository checkout"
+            exit 1
+          fi
+          python -B -c "import importlib.util, sys; assert importlib.util.find_spec('google.genai') is None, 'google.genai must not be installed in core CI'; print('Core env clean on Python', sys.version)"
+
+      - name: Verify canonical Mistral production profile (0 API calls)
+        env:
+          MISTRAL_API_KEY: ""
+          GEMINI_API_KEY: ""
+          GOOGLE_API_KEY: ""
+        run: python -B automation/run_mistral_research.py --print-production-profile
+
+      - name: Run Mistral safeguard self-test (0 API calls)
+        env:
+          MISTRAL_API_KEY: ""
+          GEMINI_API_KEY: ""
+          GOOGLE_API_KEY: ""
+        run: python -B automation/run_mistral_research.py --self-test
+
+      - name: Run full offline unittest suite (sanitized fixtures, sockets blocked)
+        env:
+          MISTRAL_API_KEY: ""
+          GEMINI_API_KEY: ""
+          GOOGLE_API_KEY: ""
+        run: python -B -m unittest discover -s automation/tests -t automation -v
+
+      - name: Run offline CSV QA check on sanitized fixtures
+        env:
+          MISTRAL_API_KEY: ""
+          GEMINI_API_KEY: ""
+          GOOGLE_API_KEY: ""
+        run: python -B automation/validate_osint_csv.py --csv automation/tests/fixtures/sanitized_weekly_sources.csv --inventory-json automation/tests/fixtures/sanitized_gdelt_77.json

@@ -730,12 +730,13 @@ def verify_cross_format_integrity(
             errors.append(f"Structured output candidate_ids {sorted(out_ids - chk_ids)} not in checkpoint")
         elif chk_ids:
             checks_passed.append("checkpoint_vs_structured_candidate_ids_match")
-        chk_gaps = checkpoint.get("coverage_gaps") or []
-        out_gaps = (structured.get("meta") or {}).get("coverage_gaps") or []
-        if chk_gaps and out_gaps != chk_gaps:
-            errors.append("Checkpoint coverage_gaps not preserved in structured output")
-        elif chk_gaps:
-            checks_passed.append("checkpoint_coverage_gaps_preserved")
+        if "coverage_gaps" in checkpoint:
+            chk_gaps = checkpoint.get("coverage_gaps") or []
+            out_gaps = (structured.get("meta") or {}).get("coverage_gaps") or []
+            if out_gaps != chk_gaps:
+                errors.append("Checkpoint coverage_gaps not preserved in structured output")
+            else:
+                checks_passed.append("checkpoint_coverage_gaps_preserved")
         summary["checkpoint_duplicates"] = len(checkpoint.get("duplicate_candidates") or [])
         summary["checkpoint_overflow"] = len(checkpoint.get("overflow_candidates") or [])
 
