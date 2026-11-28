@@ -140,7 +140,7 @@ class ProvidersAndIndependenceTests(OfflineTestCase):
         fake_client = mock.Mock()
         fake_client.models.generate_content.return_value = mock.Mock(
             text='{"ok": true}',
-            model_version="gemini-3.1-flash-lite-001",
+            model_version="gemini-unpriced-test-model-001",
             candidates=[mock.Mock(finish_reason="STOP")],
             usage_metadata=mock.Mock(prompt_token_count=321, candidates_token_count=45, total_token_count=366),
         )
@@ -149,7 +149,7 @@ class ProvidersAndIndependenceTests(OfflineTestCase):
         gp = GeminiProvider(api_key="FAKE_G", settings=load_settings(AUTOMATION_DIR), genai_module=fake_genai, allow_env_lookup=False)
         gres = gp.complete(
             ProviderRequest(
-                model="gemini-3.1-flash-lite",
+                model="gemini-unpriced-test-model",
                 messages=[{"role": "system", "content": "SYS"}, {"role": "user", "content": "USR"}],
                 max_tokens=500,
                 structured=True,
@@ -157,7 +157,7 @@ class ProvidersAndIndependenceTests(OfflineTestCase):
         )
         self.assertTrue(gres.ok)
         self.assertEqual(gres.finish_reason, "stop")
-        self.assertEqual(gres.actual_model, "gemini-3.1-flash-lite-001")
+        self.assertEqual(gres.actual_model, "gemini-unpriced-test-model-001")
         self.assertEqual(gres.prompt_tokens, 321)
         self.assertEqual(gres.completion_tokens, 45)
         self.assertTrue(gres.token_usage_available)
@@ -222,8 +222,8 @@ class ProvidersAndIndependenceTests(OfflineTestCase):
              mock.patch.object(rg, "PROMPT_FILE", DISCOVERY_PROMPT_MD), \
              mock.patch.dict(os.environ, {"GEMINI_API_KEY": "FAKE_KEY"}, clear=False), \
              mock.patch.object(rg.genai, "Client") as mock_ctor:
-            rc_dry = rg.main(["--input-json", str(GDELT_2026_11_22), "--structured", "--dry-run"])
-            rc_live = rg.main(["--input-json", str(GDELT_2026_11_22), "--structured"])
+            rc_dry = rg.main(["--input-json", str(GDELT_2026_11_22), "--model", "gemini-unpriced-test-model", "--structured", "--dry-run"])
+            rc_live = rg.main(["--input-json", str(GDELT_2026_11_22), "--model", "gemini-unpriced-test-model", "--structured"])
 
         self.assertEqual(rc_dry, 5)
         self.assertEqual(rc_live, 5)
@@ -320,3 +320,94 @@ class ProvidersAndIndependenceTests(OfflineTestCase):
             rc_m = rm.main()
         self.assertEqual(rc_m, 4)
         self.assertEqual(mr.call_count, 1)
+
+    def test_gemini_verified_pricing_and_thinking_tokens_billed(self) -> None:
+        from google.genai import types as genai_types
+        from osint_agent.config_loader import load_pricing_config
+
+        pricing_cfg = load_pricing_config(AUTOMATION_DIR / "config")
+        self.assertEqual(pricing_cfg.model_pricing_per_m.get("gemini-3.1-flash-lite"), (0.25, 1.50))
+
+        fake_genai = mock.Mock(types=genai_types)
+        fake_client = mock.Mock()
+        fake_client.models.generate_content.return_value = mock.Mock(
+            text='{"executive_summary": "ok", "records": []}',
+            model_version="gemini-3.1-flash-lite",
+            candidates=[mock.Mock(finish_reason="STOP")],
+            usage_metadata=mock.Mock(
+                prompt_token_count=1000,
+                candidates_token_count=400,
+                thoughts_token_count=200,
+                total_token_count=1600,
+            ),
+        )
+        fake_genai.Client.return_value = fake_client
+
+        settings = load_settings(AUTOMATION_DIR)
+        gp = GeminiProvider(api_key="FAKE_G", settings=settings, genai_module=fake_genai, allow_env_lookup=False)
+        res = gp.complete(
+            ProviderRequest(
+                model="gemini-3.1-flash-lite",
+                messages=[{"role": "system", "content": "SYS"}, {"role": "user", "content": "USR"}],
+                max_tokens=3500,
+                structured=True,
+            )
+        )
+        self.assertTrue(res.ok)
+        self.assertTrue(res.pricing_known)
+        self.assertTrue(res.token_usage_available)
+        self.assertEqual(res.prompt_tokens, 1000)
+        self.assertEqual(res.completion_tokens, 600)
+        self.assertEqual(res.total_tokens, 1600)
+        self.assertAlmostEqual(res.estimated_cost_usd or 0.0, 0.00115, places=8)
+        self.assertEqual(res.raw_metadata["candidates_token_count"], 400)
+        self.assertEqual(res.raw_metadata["thoughts_token_count"], 200)
+
+    def test_gemini_verified_pricing_dry_run_enforces_budget_without_bypass(self) -> None:
+        inbox_ok = self.tmp_dir / "verified_dry_ok"
+        inbox_cap = self.tmp_dir / "verified_dry_cap"
+        logs = self.tmp_dir / "verified_dry_logs"
+        with mock.patch.object(rg, "CONFIG_DIR", AUTOMATION_DIR / "config"), \
+             mock.patch.object(rg, "INBOX_DIR", inbox_ok), \
+             mock.patch.object(rg, "LOG_DIR", logs), \
+             mock.patch.object(rg, "PROMPT_FILE", DISCOVERY_PROMPT_MD), \
+             mock.patch.object(rg.genai, "Client") as mock_ctor:
+            rc_ok = rg.main([
+                "--input-json", str(GDELT_2026_11_22),
+                "--sample-size", "4",
+                "--batch-size", "4",
+                "--model", "gemini-3.1-flash-lite",
+                "--structured",
+                "--max-tokens", "3500",
+                "--max-total-cost", "0.02",
+                "--dry-run",
+            ])
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(mock_ctor.call_count, 0)
+        plan_ok = json.loads([p for p in inbox_ok.glob("*_dryrun_*.json")][0].read_text(encoding="utf-8"))
+        self.assertTrue(plan_ok["pricing_known"])
+        self.assertEqual(plan_ok["cost_status"], "estimated")
+        self.assertTrue(plan_ok["all_batches_fit_within_ceiling"])
+
+        with mock.patch.object(rg, "CONFIG_DIR", AUTOMATION_DIR / "config"), \
+             mock.patch.object(rg, "INBOX_DIR", inbox_cap), \
+             mock.patch.object(rg, "LOG_DIR", logs), \
+             mock.patch.object(rg, "PROMPT_FILE", DISCOVERY_PROMPT_MD), \
+             mock.patch.object(rg.genai, "Client") as mock_ctor_cap:
+            rc_cap = rg.main([
+                "--input-json", str(GDELT_2026_11_22),
+                "--sample-size", "4",
+                "--batch-size", "4",
+                "--model", "gemini-3.1-flash-lite",
+                "--structured",
+                "--max-tokens", "3500",
+                "--max-total-cost", "0.0001",
+                "--dry-run",
+            ])
+        self.assertEqual(rc_cap, 5)
+        self.assertEqual(mock_ctor_cap.call_count, 0)
+        plan_cap = json.loads([p for p in inbox_cap.glob("*_dryrun_*.json")][0].read_text(encoding="utf-8"))
+        self.assertTrue(plan_cap["pricing_known"])
+        self.assertEqual(plan_cap["cost_status"], "estimated")
+        self.assertFalse(plan_cap["all_batches_fit_within_ceiling"])
+        self.assertGreater(plan_cap["total_worst_case_cost_usd"], 0.0001)

@@ -202,7 +202,7 @@ class EndToEndOfflineIntegrationTests(OfflineTestCase):
              mock.patch.object(rg, "load_dotenv"), \
              mock.patch.dict(os.environ, {"GEMINI_API_KEY": "FAKE_GEMINI_E2E"}, clear=False), \
              mock.patch.object(rg.genai, "Client", return_value=fake_client):
-            rc_g = rg.main(["--input-json", str(chk_path), "--structured", "--allow-unknown-pricing"])
+            rc_g = rg.main(["--input-json", str(chk_path), "--model", "gemini-unpriced-test-model", "--structured", "--allow-unknown-pricing"])
         self.assertEqual(rc_g, 0)
 
         m_struct = [p for p in cfg.mistral_inbox_dir.glob("*_structured_*.json")][0]

@@ -289,14 +289,17 @@ class GeminiProvider:
         usage_meta = getattr(response, "usage_metadata", None)
         p_tok = _extract_optional_int(usage_meta, "prompt_token_count")
         c_tok = _extract_optional_int(usage_meta, "candidates_token_count")
+        thoughts_tok = _extract_optional_int(usage_meta, "thoughts_token_count")
+        # Gemini bills thoughts_token_count at the output token rate within max_output_tokens.
+        billable_output_tok = (c_tok + (thoughts_tok or 0)) if c_tok is not None else None
         t_tok = _extract_optional_int(usage_meta, "total_token_count")
-        if t_tok is None and p_tok is not None and c_tok is not None:
-            t_tok = p_tok + c_tok
-        usage_known = p_tok is not None and c_tok is not None
+        if t_tok is None and p_tok is not None and billable_output_tok is not None:
+            t_tok = p_tok + billable_output_tok
+        usage_known = p_tok is not None and billable_output_tok is not None
 
         pricing_known = (actual_model in self.pricing_map) or (request.model in self.pricing_map)
         pricing_model_key = actual_model if actual_model in self.pricing_map else request.model
-        est_cost = self.estimate_actual_cost(pricing_model_key, p_tok, c_tok)
+        est_cost = self.estimate_actual_cost(pricing_model_key, p_tok, billable_output_tok)
 
         return ProviderResponse(
             ok=True,
@@ -307,10 +310,14 @@ class GeminiProvider:
             finish_reason=finish_reason,
             http_status=200,
             prompt_tokens=p_tok,
-            completion_tokens=c_tok,
+            completion_tokens=billable_output_tok,
             total_tokens=t_tok,
             token_usage_available=usage_known,
             pricing_known=pricing_known,
             estimated_cost_usd=est_cost,
-            raw_metadata={"finish_reason_raw": str(raw_finish) if raw_finish is not None else ""},
+            raw_metadata={
+                "finish_reason_raw": str(raw_finish) if raw_finish is not None else "",
+                "candidates_token_count": c_tok,
+                "thoughts_token_count": thoughts_tok,
+            },
         )

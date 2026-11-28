@@ -384,6 +384,7 @@ class SharedValidationParityTests(OfflineTestCase):
              mock.patch.object(rg.genai, "Client", return_value=fake_client):
             rc_st = rg.main([
                 "--input-json", str(chk_file),
+                "--model", "gemini-unpriced-test-model",
                 "--structured",
                 "--allow-unknown-pricing",
             ])

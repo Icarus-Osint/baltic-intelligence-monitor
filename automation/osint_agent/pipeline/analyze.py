@@ -691,6 +691,18 @@ def execute_batched_structured_pipeline(
             if not resp.pricing_known:
                 all_batches_pricing_known = False
 
+        raw_usage: dict[str, Any] = {
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "total_tokens": t_tok,
+        }
+        cand_tok = resp.raw_metadata.get("candidates_token_count")
+        thoughts_tok = resp.raw_metadata.get("thoughts_token_count")
+        if cand_tok is not None:
+            raw_usage["candidates_token_count"] = cand_tok
+        if thoughts_tok is not None:
+            raw_usage["thoughts_token_count"] = thoughts_tok
+
         raw_batch_file = export_raw_batch_json(
             batch_dir,
             idx,
@@ -702,11 +714,7 @@ def execute_batched_structured_pipeline(
                 "finish_reason": resp.finish_reason,
                 "estimated_worst_case_prompt_tokens": est_prompt,
                 "token_usage_available": resp.token_usage_available,
-                "usage": {
-                    "prompt_tokens": p_tok,
-                    "completion_tokens": c_tok,
-                    "total_tokens": t_tok,
-                },
+                "usage": raw_usage,
                 "pricing_known": resp.pricing_known,
                 "estimated_cost_usd": batch_cost,
                 "input_candidate_ids": [str(c.get("candidate_id") or "") for c in batch_cands],
