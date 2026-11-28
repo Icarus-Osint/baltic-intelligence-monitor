@@ -175,7 +175,7 @@ def run_collection_stage(
     if write_checkpoint:
         target_dir = output_dir or cfg.gemini_inbox_dir
         dest = allocate_output_path(target_dir, output_prefix, run_date, "json", tz=cfg.tz)
-        checkpoint_path = write_json_atomic(dest, payload)
+        checkpoint_path = write_json_atomic(dest, payload, allow_overwrite=False)
         logging.info("Ham aday envanteri kaydedildi: %s", checkpoint_path)
 
     return CollectionStageOutcome(

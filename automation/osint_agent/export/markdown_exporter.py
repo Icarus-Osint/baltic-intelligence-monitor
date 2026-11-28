@@ -8,8 +8,15 @@ from pathlib import Path
 from typing import Any
 
 
-def write_text_atomic(target_path: Path, content: str) -> Path:
+def write_text_atomic(
+    target_path: Path,
+    content: str,
+    *,
+    allow_overwrite: bool = True,
+) -> Path:
     """Atomically write UTF-8 text to target_path using a sibling temp file, fsync, and os.replace."""
+    if not allow_overwrite and target_path.exists():
+        raise FileExistsError(f"Refusing to overwrite existing output file: {target_path}")
     target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -25,6 +32,8 @@ def write_text_atomic(target_path: Path, content: str) -> Path:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+        if not allow_overwrite and target_path.exists():
+            raise FileExistsError(f"Refusing to overwrite existing output file: {target_path}")
         os.replace(tmp_path, target_path)
         tmp_path = None
         return target_path

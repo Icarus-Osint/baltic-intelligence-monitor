@@ -238,6 +238,11 @@ class EndToEndOfflineIntegrationTests(OfflineTestCase):
                 "Verification_Status": "Verified",
                 "Access_Status": "Open",
                 "reconciled_verified": True,
+                "reconciliation_evidence": {
+                    "verified_by": "analyst_qa",
+                    "verified_at": "2026-11-27T18:00:00+03:00",
+                    "evidence_ref": f"manual_primary_check_{rec['candidate_id']}",
+                },
             })
 
         csv_dir = self.tmp_dir / "01_Sources"

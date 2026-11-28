@@ -13,8 +13,15 @@ from zoneinfo import ZoneInfo
 from ..config import allocate_output_path
 
 
-def write_json_atomic(target_path: Path, payload: dict[str, Any]) -> Path:
+def write_json_atomic(
+    target_path: Path,
+    payload: dict[str, Any],
+    *,
+    allow_overwrite: bool = True,
+) -> Path:
     """Atomically write JSON to target_path using a sibling temp file, fsync, and os.replace."""
+    if not allow_overwrite and target_path.exists():
+        raise FileExistsError(f"Refusing to overwrite existing output file: {target_path}")
     target_path.parent.mkdir(parents=True, exist_ok=True)
     serialized = json.dumps(payload, ensure_ascii=False, indent=2)
     tmp_path: Path | None = None
@@ -31,6 +38,8 @@ def write_json_atomic(target_path: Path, payload: dict[str, Any]) -> Path:
             handle.write(serialized)
             handle.flush()
             os.fsync(handle.fileno())
+        if not allow_overwrite and target_path.exists():
+            raise FileExistsError(f"Refusing to overwrite existing output file: {target_path}")
         os.replace(tmp_path, target_path)
         tmp_path = None
         return target_path
@@ -69,7 +78,7 @@ def export_structured_json(
 ) -> Path:
     """Write consolidated structured JSON to a rerun-safe atomic path."""
     dest = allocate_output_path(inbox_dir, prefix, run_date, "json", tz=tz)
-    return write_json_atomic(dest, consolidated)
+    return write_json_atomic(dest, consolidated, allow_overwrite=False)
 
 
 def export_audit_json(
@@ -81,7 +90,7 @@ def export_audit_json(
 ) -> Path:
     """Write consolidated audit JSON to a rerun-safe atomic path."""
     dest = allocate_output_path(inbox_dir, prefix, run_date, "json", tz=tz)
-    return write_json_atomic(dest, audit)
+    return write_json_atomic(dest, audit, allow_overwrite=False)
 
 
 def export_dry_run_json(
@@ -93,4 +102,4 @@ def export_dry_run_json(
 ) -> Path:
     """Write dry-run cost/batch plan JSON to a rerun-safe atomic path."""
     dest = allocate_output_path(inbox_dir, prefix, run_date, "json", tz=tz)
-    return write_json_atomic(dest, plan)
+    return write_json_atomic(dest, plan, allow_overwrite=False)

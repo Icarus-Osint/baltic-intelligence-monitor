@@ -80,6 +80,7 @@ def main(argv: list[str] | None = None) -> int:
             f"checks={len(cross.checks_passed)} errors={len(cross.errors)} warnings={len(cross.warnings)} "
             f"csv_rows={csv_summary.get('row_count', 0)}"
         )
+        print(f"QA_SCOPE: {cross.qa_scope_disclaimer}")
         for err in cross.errors:
             print(f"ERROR: {err}")
         for warn in cross.warnings:
@@ -88,11 +89,18 @@ def main(argv: list[str] | None = None) -> int:
         report = validate_csv_file(args.csv, inventory_json_path=args.inventory_json)
         payload = report.to_dict()
         passed = report.ok
+        if report.coverage_status == "unknown_legacy_inventory":
+            gaps_label = "unknown(legacy)"
+        elif report.coverage_status == "not_checked":
+            gaps_label = "n/a"
+        else:
+            gaps_label = str(report.coverage_gap_count if report.coverage_gap_count is not None else len(report.coverage_gaps))
         print(
             f"CSV_QA: status={'PASS' if passed else 'FAIL'} rows={report.row_count} "
             f"bom={report.has_utf8_bom} errors={len(report.errors)} warnings={len(report.warnings)} "
-            f"verification={report.verification_counts} gaps={len(report.coverage_gaps)}"
+            f"verification={report.verification_counts} gaps={gaps_label}"
         )
+        print(f"QA_SCOPE: {report.qa_scope_disclaimer}")
         for err in report.errors:
             print(f"ERROR: {err}")
         for warn in report.warnings:

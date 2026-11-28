@@ -183,6 +183,11 @@ class CsvQaAndCrossFormatTests(OfflineTestCase):
             URL="https://err.ee/safe-1",
             Verification_Status="Verified",
             reconciled_verified=True,
+            reconciliation_evidence={
+                "verified_by": "analyst_qa",
+                "verified_at": "2026-11-28T10:00:00+03:00",
+                "evidence_ref": "manual_primary_check_C001",
+            },
         )
         out1, rep1 = export_reconciled_csv(
             [reconciled],

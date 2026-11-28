@@ -379,6 +379,13 @@ def walk_jsonld(obj: Any, found: dict[str, Any]) -> None:
             walk_jsonld(item, found)
 
 
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _strip_control_chars(text: str) -> str:
+    return _CONTROL_CHARS_RE.sub("", text or "")
+
+
 def inspect_page_metadata(
     candidate: dict[str, Any] | CandidateRecord,
     *,
@@ -403,6 +410,9 @@ def inspect_page_metadata(
     if res.status_code is not None:
         rec.http_status = res.status_code
 
+    if res.error_type == "blocked_private_network":
+        rec.page_access_status = "Skipped: blocked non-public redirect or host"
+        return rec.to_dict()
     if res.error_type == "timeout":
         rec.page_access_status = "Request failed: Timeout"
         return rec.to_dict()
@@ -460,10 +470,10 @@ def inspect_page_metadata(
         text = re.sub(r"\s+", " ", article.get_text(" ", strip=True)).strip()
         rec.inspection_state = "inspected"
         rec.page_access_status = "HTTP 200; HTML fetched (automated inspection only)"
-        rec.page_title = page_title[:500]
-        rec.publisher_from_page = publisher[:250]
-        rec.publication_date_from_page = pub_date[:120]
-        rec.page_text_excerpt = text[: cfg.page_text_limit]
+        rec.page_title = _strip_control_chars(page_title)[:500]
+        rec.publisher_from_page = _strip_control_chars(publisher)[:250]
+        rec.publication_date_from_page = _strip_control_chars(pub_date)[:120]
+        rec.page_text_excerpt = _strip_control_chars(text)[: cfg.page_text_limit]
         return rec.to_dict()
     except Exception as exc:
         rec.inspection_state = "inaccessible"

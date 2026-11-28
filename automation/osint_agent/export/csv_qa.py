@@ -85,6 +85,14 @@ _INACCESSIBLE_STATUS_RE = re.compile(
     r"\b(403|404|429|500|502|503|blocked|timeout|timed out|inaccessible|not inspected|failed|denied|cloudflare|ddos-guard)\b",
     re.IGNORECASE,
 )
+_FUTURE_EVENT_HINT_RE = re.compile(
+    r"\b(scheduled|planned|upcoming|expected|announced|will\s+(?:take\s+place|begin|start|open|enter\s+into\s+force|hold|host|convene|meet)|set\s+for|slated\s+for|effective\s+(?:from|on)?|takes?\s+effect|enters?\s+into\s+force|to\s+be\s+held|due\s+in|planlanan|gelecek|tarihinde\s+başlayacak|yürürlüğe\s+girecek)\b",
+    re.IGNORECASE,
+)
+_MAX_SCHEDULED_FUTURE_DAYS = 1826
+QA_SCOPE_DISCLAIMER = (
+    "Schema, provenance, and consistency QA only; PASS does NOT prove independent factual verification of source claims."
+)
 
 
 @dataclass
@@ -104,6 +112,9 @@ class CsvValidationReport:
     verification_counts: dict[str, int] = field(default_factory=dict)
     inventory_summary: dict[str, Any] = field(default_factory=dict)
     coverage_gaps: list[dict[str, Any]] = field(default_factory=list)
+    coverage_status: str = "not_checked"
+    coverage_gap_count: int | None = None
+    qa_scope_disclaimer: str = QA_SCOPE_DISCLAIMER
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -116,6 +127,7 @@ class CrossFormatIntegrityReport:
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     summary: dict[str, Any] = field(default_factory=dict)
+    qa_scope_disclaimer: str = QA_SCOPE_DISCLAIMER
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -203,9 +215,40 @@ def _validate_date_field(
     return None
 
 
-def _extract_inventory_context(inventory_data: dict[str, Any] | None) -> tuple[set[str], set[str], dict[str, Any], list[dict[str, Any]], tuple[str, str] | None]:
+def _is_scheduled_future_event_announcement(
+    row_map: dict[str, str],
+    pub_date_obj: date,
+    event_date_obj: date,
+) -> bool:
+    """Allow bounded future Event_Date > Publication_Date only when context clearly states a scheduled future event."""
+    if (event_date_obj - pub_date_obj).days > _MAX_SCHEDULED_FUTURE_DAYS:
+        return False
+    combined = " ".join(
+        str(row_map.get(col) or "")
+        for col in ("Event_Date", "Title", "Content_Summary")
+    )
+    return bool(_FUTURE_EVENT_HINT_RE.search(combined))
+
+
+def _has_traceable_reconciliation_evidence(rec: dict[str, Any]) -> bool:
+    """Require non-empty traceable evidence (not a bare boolean flag) before promoting a row to Verified."""
+    ev = rec.get("reconciliation_evidence")
+    if isinstance(ev, str):
+        return len(ev.strip()) >= 8
+    if isinstance(ev, dict):
+        ref_keys = ("evidence_ref", "reconciliation_ref", "source_url_checked", "method", "notes", "artifact_path")
+        who_when_keys = ("verified_by", "verified_at")
+        has_ref_count = sum(1 for k in ref_keys if str(ev.get(k) or "").strip())
+        has_who_or_when = any(str(ev.get(k) or "").strip() for k in who_when_keys)
+        return (has_ref_count >= 1 and has_who_or_when) or (has_ref_count >= 2)
+    return False
+
+
+def _extract_inventory_context(
+    inventory_data: dict[str, Any] | None,
+) -> tuple[set[str], set[str], dict[str, Any], list[dict[str, Any]], str, int | None, tuple[str, str] | None]:
     if not inventory_data:
-        return set(), set(), {}, [], None
+        return set(), set(), {}, [], "not_checked", None, None
 
     raw_urls: set[str] = set()
     norm_urls: set[str] = set()
@@ -233,11 +276,23 @@ def _extract_inventory_context(inventory_data: dict[str, Any] | None) -> tuple[s
                     for key in ("url", "final_url", "original_url"):
                         add_url(item.get(key))
 
-    coverage_gaps = list(
-        inventory_data.get("coverage_gaps")
-        or (inventory_data.get("meta") or {}).get("coverage_gaps")
-        or []
+    has_coverage_metadata = (
+        "collector_diagnostics" in inventory_data
+        or "coverage_gaps" in inventory_data
+        or (isinstance(inventory_data.get("meta"), dict) and "coverage_gaps" in inventory_data["meta"])
     )
+    if has_coverage_metadata:
+        coverage_gaps = list(
+            inventory_data.get("coverage_gaps")
+            or (inventory_data.get("meta") or {}).get("coverage_gaps")
+            or []
+        )
+        coverage_gap_count: int | None = len(coverage_gaps)
+        coverage_status = "partial_with_gaps" if coverage_gaps else "complete_no_gaps"
+    else:
+        coverage_gaps = []
+        coverage_gap_count = None
+        coverage_status = "unknown_legacy_inventory"
 
     rw = inventory_data.get("research_window") or (inventory_data.get("meta") or {})
     window_bounds: tuple[str, str] | None = None
@@ -250,9 +305,10 @@ def _extract_inventory_context(inventory_data: dict[str, Any] | None) -> tuple[s
         "candidate_count": len(inventory_data.get("candidates") or []),
         "overflow_count": len(inventory_data.get("overflow_candidates") or []),
         "duplicate_count": len(inventory_data.get("duplicate_candidates") or []),
-        "coverage_gap_count": len(coverage_gaps),
+        "coverage_status": coverage_status,
+        "coverage_gap_count": coverage_gap_count,
     }
-    return raw_urls, norm_urls, inv_summary, coverage_gaps, window_bounds
+    return raw_urls, norm_urls, inv_summary, coverage_gaps, coverage_status, coverage_gap_count, window_bounds
 
 
 def validate_csv_rows(
@@ -271,7 +327,13 @@ def validate_csv_rows(
     formula_cells: list[str] = []
     ver_counts: dict[str, int] = {status: 0 for status in sorted(ALLOWED_CSV_VERIFICATION_STATUSES)}
 
-    raw_inv_urls, norm_inv_urls, inv_summary, coverage_gaps, window_bounds = _extract_inventory_context(inventory_data)
+    raw_inv_urls, norm_inv_urls, inv_summary, coverage_gaps, coverage_status, coverage_gap_count, window_bounds = (
+        _extract_inventory_context(inventory_data)
+    )
+    if coverage_status == "unknown_legacy_inventory":
+        warnings.append(
+            "Legacy inventory lacks collector_diagnostics/coverage_gaps; collection coverage status is unknown (not zero gaps)."
+        )
 
     if not rows:
         errors.append("CSV file is empty (missing header and rows).")
@@ -282,9 +344,12 @@ def validate_csv_rows(
             has_utf8_bom=has_utf8_bom,
             windows_excel_compatible=True,
             errors=errors,
+            warnings=warnings,
             verification_counts=ver_counts,
             inventory_summary=inv_summary,
             coverage_gaps=coverage_gaps,
+            coverage_status=coverage_status,
+            coverage_gap_count=coverage_gap_count,
         )
 
     header = list(rows[0])
@@ -356,9 +421,16 @@ def validate_csv_rows(
             warnings=warnings,
         )
         if pub_date_obj is not None and event_date_obj is not None and event_date_obj > pub_date_obj:
-            errors.append(
-                f"Row {row_num}: Event_Date ({event_date_obj.isoformat()}) is later than Publication_Date ({pub_date_obj.isoformat()})"
-            )
+            if _is_scheduled_future_event_announcement(row_map, pub_date_obj, event_date_obj):
+                warnings.append(
+                    f"Row {row_num}: Event_Date ({event_date_obj.isoformat()}) is after Publication_Date ({pub_date_obj.isoformat()}) "
+                    "— treated as scheduled future event announcement (future_scheduled_event_after_publication)"
+                )
+            else:
+                errors.append(
+                    f"Row {row_num}: Event_Date ({event_date_obj.isoformat()}) is later than Publication_Date ({pub_date_obj.isoformat()}) "
+                    "without scheduled future-event context (unexplained_event_date_after_publication)"
+                )
 
         # Verification status & Access_Status separation guard
         ver_status = str(row_map["Verification_Status"]).strip()
@@ -427,6 +499,8 @@ def validate_csv_rows(
         verification_counts=ver_counts,
         inventory_summary=inv_summary,
         coverage_gaps=coverage_gaps,
+        coverage_status=coverage_status,
+        coverage_gap_count=coverage_gap_count,
     )
 
 
@@ -494,22 +568,19 @@ def export_reconciled_csv(
 
     raw_rows: list[list[str]] = [list(EXPECTED_CSV_COLUMNS)]
     for idx, rec in enumerate(records, start=1):
-        # Refuse exporting unverified Stage 1 records as 'Verified'
+        # Refuse exporting unverified Stage 1 records or bare booleans without traceable evidence as 'Verified'
         ver_status = str(rec.get("Verification_Status") or rec.get("verification_status") or "").strip()
         factual_stage = str(rec.get("factual_claim_verification_status") or "").strip().lower()
         reconciled_flag = rec.get("reconciled_verified")
-        if ver_status == "Verified" and (
-            "pending antigravity primary inspection" in factual_stage
-            or reconciled_flag is False
-            or (
-                "URL" not in rec
-                and "page_access_verification_status" in rec
-                and reconciled_flag is not True
-            )
-        ):
-            raise ValueError(
-                f"Record #{idx}: cannot mark preliminary Stage 1 record as Verified without reconciliation/primary inspection."
-            )
+        if ver_status == "Verified":
+            if "pending antigravity primary inspection" in factual_stage or reconciled_flag is not True:
+                raise ValueError(
+                    f"Record #{idx}: cannot mark preliminary Stage 1 record as Verified without reconciliation/primary inspection."
+                )
+            if not _has_traceable_reconciliation_evidence(rec):
+                raise ValueError(
+                    f"Record #{idx}: Verification_Status='Verified' requires traceable 'reconciliation_evidence' (not a bare boolean flag)."
+                )
 
         out_row = [sanitize_csv_cell(rec.get(col, "")) for col in EXPECTED_CSV_COLUMNS]
         writer.writerow(out_row)
@@ -526,7 +597,7 @@ def export_reconciled_csv(
 
     csv_text = ("\ufeff" if include_utf8_bom else "") + buf.getvalue()
     dest = allocate_output_path(output_dir, prefix, run_date, "csv", tz=tz)
-    write_text_atomic(dest, csv_text)
+    write_text_atomic(dest, csv_text, allow_overwrite=False)
     report.csv_path = str(dest)
     return dest, report
 

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import email.utils
+import ipaddress
+import socket
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -28,6 +30,8 @@ class HttpPolicy:
     max_retry_after_sec: float = 60.0
     retry_on_statuses: frozenset[int] = frozenset()
     user_agent: str = "Mozilla/5.0 (compatible; OSINTResearchStudent/1.0)"
+    block_private_networks: bool = False
+    max_redirects: int = 5
 
 
 @dataclass
@@ -61,7 +65,7 @@ def build_gdelt_http_policy(settings: ProjectSettings) -> HttpPolicy:
 
 
 def build_page_http_policy(settings: ProjectSettings) -> HttpPolicy:
-    """Page pre-inspection policy: single attempt, respects HTTP 403/WAF blocks, 2 MB cap."""
+    """Page pre-inspection policy: single attempt, respects HTTP 403/WAF blocks, SSRF-safe redirects, 2 MB cap."""
     return HttpPolicy(
         name="page_inspector",
         timeout_sec=settings.page_timeout_sec,
@@ -70,6 +74,8 @@ def build_page_http_policy(settings: ProjectSettings) -> HttpPolicy:
         respect_retry_after=False,
         retry_on_statuses=frozenset(),
         user_agent=settings.user_agent,
+        block_private_networks=True,
+        max_redirects=5,
     )
 
 
@@ -215,6 +221,100 @@ def _endpoint_key(url: str) -> str:
     return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{parsed.path}"
 
 
+_BLOCKED_HOSTNAMES: frozenset[str] = frozenset({
+    "localhost",
+    "metadata.google.internal",
+    "metadata",
+})
+_BLOCKED_HOST_SUFFIXES: tuple[str, ...] = (".localhost", ".local", ".internal", ".arpa")
+_REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+
+
+def _is_non_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+        or not ip_obj.is_global
+    ):
+        return True
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None and _is_non_public_ip(mapped):
+        return True
+    return False
+
+
+def _is_mock_obj(obj: object) -> bool:
+    return getattr(type(obj), "__module__", "").startswith("unittest.mock")
+
+
+def _should_resolve_dns() -> bool:
+    if _is_mock_obj(socket.getaddrinfo):
+        return True
+    return not _is_mock_obj(socket.socket)
+
+
+def validate_public_http_url(url: str, *, resolve_dns: bool | None = None) -> tuple[bool, str]:
+    """Validate that url uses http/https and targets a public host/IP (blocks SSRF to local/private/metadata targets)."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False, "empty URL"
+    parsed = urlparse(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return False, f"disallowed scheme '{scheme or 'none'}'"
+    hostname = parsed.hostname
+    if not hostname:
+        return False, "missing hostname"
+    host = hostname.strip().lower().rstrip(".")
+    if not host:
+        return False, "empty hostname"
+    if host in _BLOCKED_HOSTNAMES or host.endswith(_BLOCKED_HOST_SUFFIXES):
+        return False, f"non-public hostname '{host}'"
+
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        if _is_non_public_ip(ip_literal):
+            return False, f"non-public IP literal '{host}'"
+        return True, ""
+
+    should_dns = _should_resolve_dns() if resolve_dns is None else bool(resolve_dns)
+    if should_dns:
+        port = parsed.port or (443 if scheme == "https" else 80)
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            # Let HTTP client report DNS/connection failures cleanly if host cannot resolve.
+            return True, ""
+        for _family, _socktype, _proto, _canonname, sockaddr in infos:
+            if not sockaddr:
+                continue
+            addr_text = str(sockaddr[0]).split("%", 1)[0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr_text)
+            except ValueError:
+                continue
+            if _is_non_public_ip(resolved_ip):
+                return False, f"hostname '{host}' resolved to non-public IP '{resolved_ip}'"
+    return True, ""
+
+
+def _close_response_quietly(resp: object) -> None:
+    close_fn = getattr(resp, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
 class HttpClient:
     """Explicit-policy HTTP client wrapping a requests.Session with zero transport retries."""
 
@@ -247,6 +347,77 @@ class HttpClient:
             delay = min(delay, self.policy.backoff_max_sec)
         return max(0.0, delay)
 
+    def _request_once_with_redirect_guard(
+        self,
+        *,
+        method: str,
+        url: str,
+        params: dict[str, str] | None,
+        headers: dict[str, str],
+        json_body: dict | None,
+        allow_redirects: bool,
+        attempt: int,
+        last_retry_after: float | None,
+    ) -> tuple[requests.Response | None, str, HttpFetchResult | None]:
+        current_url = url
+        current_params = params
+        redirect_hops = 0
+
+        while True:
+            resp = self._session.request(
+                method=method.upper(),
+                url=current_url,
+                params=current_params,
+                headers=headers,
+                json=json_body,
+                timeout=self.policy.timeout_sec,
+                allow_redirects=False if self.policy.block_private_networks else allow_redirects,
+                stream=True,
+            )
+            status = int(resp.status_code)
+            resp_headers = {str(k): str(v) for k, v in (getattr(resp, "headers", None) or {}).items()}
+            if self.policy.block_private_networks and allow_redirects and status in _REDIRECT_STATUSES:
+                location = (resp_headers.get("Location") or resp_headers.get("location") or "").strip()
+                if location:
+                    _close_response_quietly(resp)
+                    if redirect_hops >= max(0, int(self.policy.max_redirects)):
+                        return (
+                            None,
+                            current_url,
+                            HttpFetchResult(
+                                ok=False,
+                                status_code=status,
+                                final_url=current_url,
+                                headers=resp_headers,
+                                error=f"Too many redirects (>{self.policy.max_redirects})",
+                                error_type="blocked_private_network",
+                                attempts=attempt,
+                                retry_after_used=last_retry_after,
+                            ),
+                        )
+                    next_url = urljoin(current_url, location)
+                    allowed, reason = validate_public_http_url(next_url)
+                    if not allowed:
+                        return (
+                            None,
+                            current_url,
+                            HttpFetchResult(
+                                ok=False,
+                                status_code=status,
+                                final_url=current_url,
+                                headers=resp_headers,
+                                error=f"Blocked non-public redirect target ({reason})",
+                                error_type="blocked_private_network",
+                                attempts=attempt,
+                                retry_after_used=last_retry_after,
+                            ),
+                        )
+                    redirect_hops += 1
+                    current_url = next_url
+                    current_params = None
+                    continue
+            return resp, current_url, None
+
     def request(
         self,
         method: str,
@@ -257,6 +428,18 @@ class HttpClient:
         json_body: dict | None = None,
         allow_redirects: bool = True,
     ) -> HttpFetchResult:
+        if self.policy.block_private_networks:
+            allowed, reason = validate_public_http_url(url)
+            if not allowed:
+                return HttpFetchResult(
+                    ok=False,
+                    status_code=None,
+                    final_url=url,
+                    error=f"Blocked non-public URL ({reason})",
+                    error_type="blocked_private_network",
+                    attempts=0,
+                )
+
         endpoint = _endpoint_key(url)
         active_defer = self._deferred_endpoints.get(endpoint)
         if active_defer is not None:
@@ -287,15 +470,15 @@ class HttpClient:
 
         for attempt in range(1, max_attempts + 1):
             try:
-                resp = self._session.request(
-                    method=method.upper(),
+                resp, effective_url, blocked_result = self._request_once_with_redirect_guard(
+                    method=method,
                     url=url,
                     params=params,
                     headers=req_headers,
-                    json=json_body,
-                    timeout=self.policy.timeout_sec,
+                    json_body=json_body,
                     allow_redirects=allow_redirects,
-                    stream=True,
+                    attempt=attempt,
+                    last_retry_after=last_retry_after,
                 )
             except requests.Timeout as exc:
                 msg = redact_text(f"{type(exc).__name__}: {exc}", self._secrets)
@@ -330,9 +513,12 @@ class HttpClient:
                     retry_after_used=last_retry_after,
                 )
 
+            if blocked_result is not None or resp is None:
+                return blocked_result  # type: ignore[return-value]
+
             resp_headers = {str(k): str(v) for k, v in (getattr(resp, "headers", None) or {}).items()}
             status = int(resp.status_code)
-            final_url = str(getattr(resp, "url", "") or url)
+            final_url = str(getattr(resp, "url", "") or effective_url)
 
             if status in self.policy.retry_on_statuses:
                 ra_raw = resp_headers.get("Retry-After") or resp_headers.get("retry-after")
