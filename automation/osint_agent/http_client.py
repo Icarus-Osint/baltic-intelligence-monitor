@@ -75,11 +75,13 @@ def build_page_http_policy(settings: ProjectSettings) -> HttpPolicy:
 
 def build_llm_http_policy(settings: ProjectSettings, timeout_sec: float | None = None) -> HttpPolicy:
     """Paid/free LLM HTTP policy: strictly ZERO automatic retries."""
+    if int(settings.mistral_max_retries) != 0:
+        raise ValueError("LLM HTTP automatic retries must remain disabled (mistral_max_retries=0).")
     return HttpPolicy(
         name="llm_zero_retry",
         timeout_sec=timeout_sec if timeout_sec is not None else settings.mistral_timeout_sec,
         max_response_bytes=5_000_000,
-        max_retries=0,
+        max_retries=int(settings.mistral_max_retries),
         backoff_base_sec=0.0,
         backoff_max_sec=0.0,
         respect_retry_after=False,

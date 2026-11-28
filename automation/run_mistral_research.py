@@ -60,6 +60,7 @@ from osint_agent.pipeline import (  # noqa: E402
     enrich_candidates,
     execute_batched_structured_pipeline as _pipeline_execute_structured,
     extract_checkpoint_context,
+    run_offline_replay_pipeline,
     run_self_test_suite,
     select_stratified_sample,
     slugify_model,
@@ -131,6 +132,86 @@ COMPARATIVE_CONTEXT_EVIDENCE_RE = _GUARDRAILS_CFG.comparative_context_evidence_r
 INACCESSIBLE_CLAIM_RE = _GUARDRAILS_CFG.inaccessible_claim_re
 
 SEARCHES = list(_QUERIES_CFG)
+
+__all__ = [
+    "ALLOWED_PAGE_ACCESS_STATUSES",
+    "ALLOWED_RELEVANCE_TIERS",
+    "ALLOWED_SOURCE_TYPES",
+    "BATCH_SIZE_DEFAULT",
+    "CONFIG_DIR",
+    "CandidateRecord",
+    "COMPARATIVE_CONTEXT_EVIDENCE_RE",
+    "DERUSSIFICATION_POLICY_EVIDENCE_RE",
+    "ENV_FILE",
+    "ESTONIA_LATVIA_EVIDENCE_RE",
+    "FACTUAL_CLAIM_VERIFICATION_DEFAULT",
+    "GDELT_URL",
+    "INACCESSIBLE_CLAIM_RE",
+    "KNOWN_NON_OFFICIAL_DOMAINS",
+    "LOG_DIR",
+    "MAX_PAGES_TO_INSPECT",
+    "MAX_PER_QUERY",
+    "MAX_TOKENS_DEFAULT",
+    "MAX_TOTAL_COST_DEFAULT",
+    "MAX_UNIQUE_CANDIDATES",
+    "MISTRAL_ENDPOINT",
+    "MISTRAL_INBOX_DIR",
+    "MODEL_DEFAULT",
+    "MODEL_PRICING_PER_M",
+    "OFFICIAL_INSTITUTION_DOMAIN_RE",
+    "PAGE_TEXT_LIMIT",
+    "PROMPT_FILE",
+    "RELEVANCE_TIER_LABELS_TR",
+    "REQUIRED_SUBSTANTIVE_FIELDS",
+    "REQUIRED_SUBSTANTIVE_FIELDS_LEGACY",
+    "REQUIRED_TOP_FIELDS",
+    "ROOT",
+    "SEARCHES",
+    "TZ",
+    "USER_AGENT",
+    "allocate_batch_dir",
+    "assign_candidate_ids",
+    "audit_urls",
+    "build_candidate_payload",
+    "build_dry_run_plan",
+    "build_input_snapshot",
+    "build_model_prompt",
+    "build_structured_messages",
+    "build_url_lookup",
+    "check_access_narrative_consistency",
+    "check_geographic_grounding",
+    "chunk_candidates",
+    "compute_accounting_summary",
+    "date_window",
+    "estimate_cost_usd",
+    "estimate_worst_case_cost_usd",
+    "evaluate_thesis_relevance_guardrail",
+    "execute_batched_structured_pipeline",
+    "expected_page_access_verification_status",
+    "gdelt_search",
+    "infer_thesis_relevance_tier",
+    "inspect_page",
+    "is_official_source_domain",
+    "load_candidates_from_json",
+    "load_candidates_with_metadata",
+    "lock_and_validate_record",
+    "main",
+    "make_non_valid_entry",
+    "normalize_space",
+    "normalize_url",
+    "output_path",
+    "parse_args",
+    "redact",
+    "render_consolidated_markdown",
+    "run_mistral_completion",
+    "run_self_test",
+    "select_stratified_sample",
+    "setup_logging",
+    "slugify_model",
+    "synthesize_consolidated_output",
+    "validate_structured_batch",
+    "walk_jsonld",
+]
 
 
 def _runtime_settings() -> ProjectSettings:
@@ -293,7 +374,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--structured", action="store_true", help="Use strict JSON structured output + deterministic safeguards")
     parser.add_argument("--max-total-cost", type=float, default=MAX_TOTAL_COST_DEFAULT, help="Maximum cumulative worst-case USD cost ceiling (default 0.10)")
     parser.add_argument("--max-est-cost", type=float, default=None, help="Deprecated alias capping --max-total-cost if smaller")
-    parser.add_argument("--allow-unknown-pricing", action="store_true", help="Explicitly allow paid run when model pricing is not in pricing.json")
+    parser.add_argument("--allow-unknown-pricing", action="store_true", help="Explicitly approve paid run when pricing.json lacks model rates (does NOT guarantee free-tier usage)")
     parser.add_argument("--self-test", action="store_true", help="Run offline adversarial unit tests with zero API calls")
     parser.add_argument("--replay-json", type=Path, help="Replay a saved Mistral structured JSON locally with zero API calls")
     parser.add_argument("--dry-run", action="store_true", help="Compute batch layout and worst-case cost ceiling locally with zero API calls")
@@ -451,55 +532,31 @@ def main() -> int:
         if not args.replay_json.exists():
             logging.error("Replay JSON dosyasi bulunamadi: %s", args.replay_json)
             return 2
-        saved_raw_content = args.replay_json.read_text(encoding="utf-8")
         prefix_base = f"{model_slug}_{scope_tag}_local_validation"
-        batch_dir = allocate_batch_dir(prefix_base, run_date)
-
-        def replay_completion(_m: list[dict[str, str]], b_idx: int, _b_cands: list[dict[str, Any]]) -> tuple[int, dict[str, Any], str]:
-            if b_idx != 1:
-                return 400, {}, "Replay only supports matching batch size covering saved JSON"
-            return (
-                200,
-                {
-                    "model": model,
-                    "choices": [{"finish_reason": "stop", "message": {"content": saved_raw_content}}],
-                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-                },
-                "",
-            )
-
-        effective_batch_size = max(len(selected), args.batch_size)
-        is_legacy_replay = '"candidate_id"' not in saved_raw_content
-        consolidated, audit, exit_code = _pipeline_execute_structured(
+        consolidated, _audit, out_json, out_audit, out_md, exit_code = run_offline_replay_pipeline(
+            replay_json_path=args.replay_json,
+            inbox_dir=MISTRAL_INBOX_DIR,
+            prefix_base=prefix_base,
+            tz=TZ,
             template=template,
             selected=selected,
             start_date=start_date,
             end_date=end_date,
             run_date=run_date,
             model=model,
-            batch_size=effective_batch_size,
+            batch_size=args.batch_size,
             max_tokens=args.max_tokens,
             max_total_cost=max_total_cost,
-            batch_dir=batch_dir,
-            completion_fn=replay_completion,
             mode_label="Local Replay Validation (0 API call)",
-            input_label=f"{input_label} | replay={args.replay_json}",
+            input_label=input_label,
             total_pool_count=total_pool_count,
             is_sample=is_sample,
-            allow_legacy_url_lookup=is_legacy_replay,
             provider_name="mistral",
             pricing_map=pricing_map,
-            is_offline_replay=True,
             coverage_gaps=coverage_gaps,
             guardrails=guardrails_cfg,
             schema_version="mistral_osint_v3_candidate_id",
         )
-        out_json = output_path(prefix_base, run_date, "json")
-        out_audit = output_path(f"{prefix_base}_audit", run_date, "json")
-        out_md = output_path(prefix_base, run_date, "md")
-        write_json_atomic(out_json, consolidated)
-        write_json_atomic(out_audit, audit)
-        write_text_atomic(out_md, render_consolidated_markdown(consolidated, audit))
         logging.info(
             "REPLAY_VALIDATION_DONE: accounting=%s validated=%d rejected=%d downgrades=%d files=(%s, %s, %s)",
             consolidated["accounting"]["accounting_check_passed"],

@@ -82,6 +82,7 @@ def build_checkpoint_payload(
     normalized_candidates = [CandidateRecord.from_dict(c).to_dict() for c in id_locked]
     payload: dict[str, Any] = {
         "schema_version": "2.0",
+        "execution_mode": "collection_only",
         "collected_at": datetime.now(settings.tz).isoformat(),
         "run_date": run_date,
         "research_window": {"start": start_date, "end": end_date, "inclusive": True},

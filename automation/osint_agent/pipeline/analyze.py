@@ -10,9 +10,10 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ..config import load_settings
-from ..config_loader import GuardrailsConfig, load_pricing_config
-from ..export.json_exporter import export_raw_batch_json
+from ..config import ProjectSettings, allocate_output_path, load_settings
+from ..config_loader import GuardrailsConfig, PricingConfig, load_pricing_config
+from ..export.json_exporter import allocate_batch_dir, export_raw_batch_json, write_json_atomic
+from ..export.markdown_exporter import render_consolidated_markdown, write_text_atomic
 from ..models import assign_candidate_ids
 from ..providers.base import (
     BaseLLMProvider,
@@ -31,6 +32,20 @@ CompletionFn = Callable[[list[dict[str, str]], int, list[dict[str, Any]]], tuple
 
 def slugify_model(model: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "_", model).strip("_").lower()
+
+
+def resolve_default_max_total_cost(
+    settings: ProjectSettings | None = None,
+    pricing_cfg: PricingConfig | None = None,
+) -> float:
+    """Resolve authoritative cumulative cost ceiling from pricing.json with ProjectSettings fallback."""
+    if pricing_cfg is not None:
+        return float(pricing_cfg.default_max_total_cost_usd)
+    cfg = settings or load_settings()
+    try:
+        return float(load_pricing_config(cfg.config_dir).default_max_total_cost_usd)
+    except Exception:
+        return float(cfg.mistral_max_total_cost_default)
 
 
 def extract_checkpoint_context(json_path: Path, tz: ZoneInfo) -> dict[str, Any]:
@@ -364,6 +379,7 @@ def build_dry_run_plan(
 
     return {
         "mode": "dry_run_no_api_call",
+        "execution_mode": "offline_dry_run",
         "provider": eff_provider,
         "input_file": input_label,
         "run_date": run_date,
@@ -371,6 +387,11 @@ def build_dry_run_plan(
         "pricing_known": all_pricing_known,
         "cost_status": cost_status,
         "allow_unknown_pricing": allow_unknown_pricing,
+        "unknown_pricing_disclaimer": (
+            "--allow-unknown-pricing approved unpriced execution ONLY; it does NOT guarantee free-tier usage."
+            if allow_unknown_pricing
+            else ""
+        ),
         "total_candidates": len(selected),
         "batch_size": batch_size,
         "planned_batches": planned,
@@ -456,6 +477,67 @@ def _invoke_legacy_completion(
     )
 
 
+def _mark_remaining_unprocessed(
+    batches: list[list[dict[str, Any]]],
+    start_batch_idx_zero_based: int,
+    reason: str,
+    unprocessed_batches: list[int],
+    unprocessed_records: list[dict[str, Any]],
+    guardrails: GuardrailsConfig | None,
+) -> None:
+    for rem_idx in range(start_batch_idx_zero_based, len(batches)):
+        unprocessed_batches.append(rem_idx + 1)
+        for cand in batches[rem_idx]:
+            unprocessed_records.append(
+                make_non_valid_entry(cand, rem_idx + 1, [reason], guardrails=guardrails)
+            )
+
+
+def _check_pre_batch_budget(
+    *,
+    batch_idx: int,
+    model: str,
+    batch_worst_cost: float | None,
+    cumulative_known_cost: float,
+    max_total_cost: float,
+    allow_unknown_pricing: bool,
+    is_offline_replay: bool,
+) -> str:
+    if batch_worst_cost is None and not allow_unknown_pricing and not is_offline_replay:
+        return f"unknown_model_pricing_blocked_before_batch_{batch_idx}(model={model})"
+    if batch_worst_cost is not None and (cumulative_known_cost + batch_worst_cost) > max_total_cost:
+        return (
+            f"max_total_cost_exceeded_before_batch_{batch_idx}"
+            f"(cum={cumulative_known_cost:.6f}+worst={batch_worst_cost:.6f}>{max_total_cost:.4f})"
+        )
+    return ""
+
+
+def _summarize_token_and_cost_totals(
+    *,
+    has_executed_batches: bool,
+    all_batches_tokens_known: bool,
+    all_batches_pricing_known: bool,
+    is_offline_replay: bool,
+    total_prompt_tokens: int,
+    total_completion_tokens: int,
+    total_tokens_sum: int,
+    cumulative_known_cost: float,
+) -> tuple[int | None, int | None, int | None, float | None, bool, str]:
+    if not has_executed_batches:
+        return 0, 0, 0, 0.0, False, "zero_spent_blocked"
+    out_p: int | None = total_prompt_tokens if all_batches_tokens_known else None
+    out_c: int | None = total_completion_tokens if all_batches_tokens_known else None
+    out_t: int | None = total_tokens_sum if all_batches_tokens_known else None
+    if is_offline_replay:
+        return out_p, out_c, out_t, (cumulative_known_cost if all_batches_tokens_known else None), all_batches_tokens_known, "offline_replay_zero_api_cost"
+    if not all_batches_tokens_known:
+        return out_p, out_c, out_t, None, False, "unknown_token_usage"
+    if not all_batches_pricing_known:
+        return out_p, out_c, out_t, None, True, "unknown_pricing"
+    return out_p, out_c, out_t, cumulative_known_cost, True, "calculated"
+
+
 def execute_batched_structured_pipeline(
     template: str,
     selected: list[dict[str, Any]],
@@ -480,6 +562,7 @@ def execute_batched_structured_pipeline(
     pricing_map: Mapping[str, tuple[float, float]] | None = None,
     allow_unknown_pricing: bool = False,
     is_offline_replay: bool = False,
+    execution_mode: str = "",
     coverage_gaps: list[dict[str, Any]] | None = None,
     guardrails: GuardrailsConfig | None = None,
     schema_version: str | None = None,
@@ -490,6 +573,14 @@ def execute_batched_structured_pipeline(
 
     eff_provider = (getattr(provider, "name", "") or provider_name or "mistral").strip().lower()
     eff_pricing = _resolve_pricing_map(provider, pricing_map)
+    eff_exec_mode = execution_mode or ("offline_replay" if is_offline_replay else "live_structured_llm")
+
+    if allow_unknown_pricing and not is_offline_replay:
+        logging.warning(
+            "UYARI: --allow-unknown-pricing aktif (%s / %s). Bu bayrak ücretsiz (free-tier) kullanım garantisi VERMEZ; sağlayıcı kotası ve ücretlendirme kuralları geçerlidir.",
+            eff_provider,
+            model,
+        )
 
     selected = assign_candidate_ids(selected)
     batches = chunk_candidates(selected, batch_size)
@@ -521,30 +612,18 @@ def execute_batched_structured_pipeline(
         else:
             est_prompt, batch_worst_cost = calculate_worst_case_cost_usd(model, messages, max_tokens, eff_pricing)
 
-        if batch_worst_cost is None and not allow_unknown_pricing and not is_offline_replay:
-            halt_reason = f"unknown_model_pricing_blocked_before_batch_{idx}(model={model})"
-            logging.error("Model fiyatlandirmasi dogrulanamadi (%s). Katı butce politikasi geregi istek engellendi.", halt_reason)
-            for rem_idx in range(idx - 1, planned_batches):
-                unprocessed_batches.append(rem_idx + 1)
-                for c in batches[rem_idx]:
-                    unprocessed_records.append(
-                        make_non_valid_entry(c, rem_idx + 1, [halt_reason], guardrails=guardrails)
-                    )
-            exit_code = 5
-            break
-
-        if batch_worst_cost is not None and (cumulative_known_cost + batch_worst_cost) > max_total_cost:
-            halt_reason = (
-                f"max_total_cost_exceeded_before_batch_{idx}"
-                f"(cum={cumulative_known_cost:.6f}+worst={batch_worst_cost:.6f}>{max_total_cost:.4f})"
-            )
-            logging.error("Maliyet tavani asilacak (%s). Kalan partiler durduruldu.", halt_reason)
-            for rem_idx in range(idx - 1, planned_batches):
-                unprocessed_batches.append(rem_idx + 1)
-                for c in batches[rem_idx]:
-                    unprocessed_records.append(
-                        make_non_valid_entry(c, rem_idx + 1, [halt_reason], guardrails=guardrails)
-                    )
+        halt_reason = _check_pre_batch_budget(
+            batch_idx=idx,
+            model=model,
+            batch_worst_cost=batch_worst_cost,
+            cumulative_known_cost=cumulative_known_cost,
+            max_total_cost=max_total_cost,
+            allow_unknown_pricing=allow_unknown_pricing,
+            is_offline_replay=is_offline_replay,
+        )
+        if halt_reason:
+            logging.error("Maliyet/fiyatlandirma korumasi devrede (%s). Kalan partiler durduruldu.", halt_reason)
+            _mark_remaining_unprocessed(batches, idx - 1, halt_reason, unprocessed_batches, unprocessed_records, guardrails)
             exit_code = 5
             break
 
@@ -582,12 +661,7 @@ def execute_batched_structured_pipeline(
                         "error": resp.error,
                     },
                 )
-            for rem_idx in range(idx - 1, planned_batches):
-                unprocessed_batches.append(rem_idx + 1)
-                for c in batches[rem_idx]:
-                    unprocessed_records.append(
-                        make_non_valid_entry(c, rem_idx + 1, [halt_reason], guardrails=guardrails)
-                    )
+            _mark_remaining_unprocessed(batches, idx - 1, halt_reason, unprocessed_batches, unprocessed_records, guardrails)
             exit_code = 4
             break
 
@@ -699,46 +773,27 @@ def execute_batched_structured_pipeline(
                 len(outcome["audit"]["candidate_id_errors"]),
                 len(outcome["audit"]["duplicate_candidate_ids"]),
             )
-            for rem_idx in range(idx, planned_batches):
-                unprocessed_batches.append(rem_idx + 1)
-                for c in batches[rem_idx]:
-                    unprocessed_records.append(
-                        make_non_valid_entry(c, rem_idx + 1, [halt_reason], guardrails=guardrails)
-                    )
+            _mark_remaining_unprocessed(batches, idx, halt_reason, unprocessed_batches, unprocessed_records, guardrails)
             exit_code = 6
             break
 
-    if not batch_outcomes:
-        out_p_tok: int | None = 0
-        out_c_tok: int | None = 0
-        out_t_tok: int | None = 0
-        out_cost: float | None = 0.0
-        token_usage_known = False
-        cost_status = "zero_spent_blocked"
-    else:
-        token_usage_known = all_batches_tokens_known
-        out_p_tok = total_prompt_tokens if all_batches_tokens_known else None
-        out_c_tok = total_completion_tokens if all_batches_tokens_known else None
-        out_t_tok = total_tokens_sum if all_batches_tokens_known else None
-
-        if is_offline_replay:
-            out_cost = cumulative_known_cost if all_batches_tokens_known else None
-            cost_status = "offline_replay_zero_api_cost"
-        elif not all_batches_tokens_known:
-            out_cost = None
-            cost_status = "unknown_token_usage"
-        elif not all_batches_pricing_known:
-            out_cost = None
-            cost_status = "unknown_pricing"
-        else:
-            out_cost = cumulative_known_cost
-            cost_status = "calculated"
+    out_p_tok, out_c_tok, out_t_tok, out_cost, token_usage_known, cost_status = _summarize_token_and_cost_totals(
+        has_executed_batches=bool(batch_outcomes),
+        all_batches_tokens_known=all_batches_tokens_known,
+        all_batches_pricing_known=all_batches_pricing_known,
+        is_offline_replay=is_offline_replay,
+        total_prompt_tokens=total_prompt_tokens,
+        total_completion_tokens=total_completion_tokens,
+        total_tokens_sum=total_tokens_sum,
+        cumulative_known_cost=cumulative_known_cost,
+    )
 
     eff_schema = schema_version or (
         "gemini_osint_v3_candidate_id" if eff_provider == "gemini" else "mistral_osint_v3_candidate_id"
     )
     meta_info = {
         "provider": eff_provider,
+        "execution_mode": eff_exec_mode,
         "schema_version": eff_schema,
         "mode_label": mode_label,
         "run_date": run_date,
@@ -759,6 +814,12 @@ def execute_batched_structured_pipeline(
         "completion_tokens": out_c_tok,
         "total_tokens": out_t_tok,
         "pricing_known": all_batches_pricing_known,
+        "allow_unknown_pricing": allow_unknown_pricing,
+        "unknown_pricing_disclaimer": (
+            "--allow-unknown-pricing approved unpriced execution ONLY; does NOT guarantee free-tier usage."
+            if allow_unknown_pricing
+            else ""
+        ),
         "cost_status": cost_status,
         "estimated_cost_usd": out_cost,
         "max_total_cost_usd": max_total_cost,
@@ -780,3 +841,84 @@ def execute_batched_structured_pipeline(
         guardrails=guardrails,
     )
     return consolidated, consolidated_audit, exit_code
+
+
+def run_offline_replay_pipeline(
+    *,
+    replay_json_path: Path,
+    inbox_dir: Path,
+    prefix_base: str,
+    tz: ZoneInfo,
+    template: str,
+    selected: list[dict[str, Any]],
+    start_date: str,
+    end_date: str,
+    run_date: str,
+    model: str,
+    batch_size: int,
+    max_tokens: int,
+    max_total_cost: float,
+    mode_label: str,
+    input_label: str,
+    total_pool_count: int,
+    is_sample: bool,
+    provider_name: str,
+    pricing_map: Mapping[str, tuple[float, float]],
+    coverage_gaps: list[dict[str, Any]],
+    guardrails: GuardrailsConfig | None,
+    schema_version: str,
+) -> tuple[dict[str, Any], dict[str, Any], Path, Path, Path, int]:
+    """Shared zero-API-call replay runner used by both Gemini and Mistral entry points."""
+    saved_raw_content = replay_json_path.read_text(encoding="utf-8")
+    batch_dir = allocate_batch_dir(inbox_dir, prefix_base, run_date, tz)
+
+    def replay_completion(_m: list[dict[str, str]], b_idx: int, _b_cands: list[dict[str, Any]]) -> tuple[int, dict[str, Any], str]:
+        if b_idx != 1:
+            return 400, {}, "Replay only supports matching batch size covering saved JSON"
+        return (
+            200,
+            {
+                "model": model,
+                "choices": [{"finish_reason": "stop", "message": {"content": saved_raw_content}}],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            },
+            "",
+        )
+
+    effective_batch_size = max(len(selected), batch_size)
+    is_legacy_replay = '"candidate_id"' not in saved_raw_content
+    consolidated, audit, exit_code = execute_batched_structured_pipeline(
+        template=template,
+        selected=selected,
+        start_date=start_date,
+        end_date=end_date,
+        run_date=run_date,
+        model=model,
+        batch_size=effective_batch_size,
+        max_tokens=max_tokens,
+        max_total_cost=max_total_cost,
+        batch_dir=batch_dir,
+        completion_fn=replay_completion,
+        mode_label=mode_label,
+        input_label=f"{input_label} | replay={replay_json_path}",
+        total_pool_count=total_pool_count,
+        is_sample=is_sample,
+        allow_legacy_url_lookup=is_legacy_replay,
+        provider_name=provider_name,
+        pricing_map=pricing_map,
+        is_offline_replay=True,
+        execution_mode="offline_replay",
+        coverage_gaps=coverage_gaps,
+        guardrails=guardrails,
+        schema_version=schema_version,
+    )
+    out_json = allocate_output_path(inbox_dir, prefix_base, run_date, "json", tz=tz)
+    out_audit = allocate_output_path(inbox_dir, f"{prefix_base}_audit", run_date, "json", tz=tz)
+    out_md = allocate_output_path(inbox_dir, prefix_base, run_date, "md", tz=tz)
+    consolidated["meta"]["structured_json_file"] = str(out_json)
+    consolidated["meta"]["audit_file"] = str(out_audit)
+    consolidated["meta"]["report_file"] = str(out_md)
+    write_json_atomic(out_json, consolidated)
+    write_json_atomic(out_audit, audit)
+    write_text_atomic(out_md, render_consolidated_markdown(consolidated, audit))
+    return consolidated, audit, out_json, out_audit, out_md, exit_code

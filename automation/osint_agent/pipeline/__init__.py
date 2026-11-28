@@ -8,6 +8,8 @@ from .analyze import (
     chunk_candidates,
     execute_batched_structured_pipeline,
     extract_checkpoint_context,
+    resolve_default_max_total_cost,
+    run_offline_replay_pipeline,
     select_stratified_sample,
     slugify_model,
 )
@@ -33,7 +35,9 @@ __all__ = [
     "execute_batched_structured_pipeline",
     "extract_checkpoint_context",
     "load_checkpoint_candidates",
+    "resolve_default_max_total_cost",
     "run_collection_stage",
+    "run_offline_replay_pipeline",
     "run_self_test_suite",
     "select_stratified_sample",
     "slugify_model",

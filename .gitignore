@@ -7,10 +7,15 @@
 !automation/.gitignore
 !automation/.env.example
 !automation/requirements.txt
+!automation/requirements-core.txt
+!automation/requirements-gemini.txt
 !automation/run_gemini_research.py
 !automation/run_mistral_research.py
 !automation/test_mistral_connection.py
 !automation/collect_osint_sources.py
+!automation/validate_osint_csv.py
+!automation/README.md
+!automation/DEPLOYMENT_AND_ACCEPTANCE_PLAN.md
 !automation/setup.bat
 !automation/run_now.bat
 !automation/install_weekly_task.ps1

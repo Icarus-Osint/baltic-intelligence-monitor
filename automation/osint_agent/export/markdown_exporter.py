@@ -59,7 +59,7 @@ def render_consolidated_markdown(consolidated: dict[str, Any], audit: dict[str, 
     lines = [
         f"# {provider_label} OSINT Güvenli İş Akışı Raporu ({meta.get('mode_label', 'Safeguarded Run')})",
         "",
-        f"- **Sağlayıcı / Şema Sürümü:** `{provider_slug}` / `{consolidated.get('schema_version', 'mistral_osint_v3_candidate_id')}`",
+        f"- **Sağlayıcı / Çalışma Modu / Şema Sürümü:** `{provider_slug}` / `{meta.get('execution_mode', 'live_structured_llm')}` / `{consolidated.get('schema_version', 'mistral_osint_v3_candidate_id')}`",
         f"- **Çalıştırma Tarihi:** {meta.get('run_date')} (Pencere: {meta.get('start_date')} – {meta.get('end_date')})",
         f"- **Model (İstenen / Gerçekleşen):** `{meta.get('requested_model')}` / `{meta.get('actual_model')}`",
         f"- **Toplam Aday / Parti Sayısı:** `{acc['total_input_candidates']}` aday | `{audit['total_batches_executed']}/{audit['total_batches_planned']}` parti (parti boyutu=`{meta.get('batch_size')}`)",
@@ -72,6 +72,8 @@ def render_consolidated_markdown(consolidated: dict[str, Any], audit: dict[str, 
         f"- **Tez İlişki Dağılımı:** `Direct={tiers.get('Direct', 0)}`, `Indirect={tiers.get('Indirect', 0)}`, `Background={tiers.get('Background', 0)}`, `Irrelevant={tiers.get('Irrelevant', 0)}` (koruma düşürmesi=`{counts['relevance_overclaims_downgraded']}`)",
         f"- **İnceleme Gerektiren (Review Flag) / Çelişkili Özet:** `{counts.get('review_flagged_records', 0)}` kayıt / `{counts.get('contradictory_summary_flags', 0)}` bayrak",
     ]
+    if meta.get("unknown_pricing_disclaimer"):
+        lines.append(f"- **Maliyet Uyarısı:** {meta['unknown_pricing_disclaimer']}")
     gaps = meta.get("coverage_gaps") or []
     if gaps:
         gap_summary = ", ".join(f"{g.get('category', '?')}({g.get('status', '?')})" for g in gaps)

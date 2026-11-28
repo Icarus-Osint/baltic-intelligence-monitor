@@ -141,10 +141,13 @@ class GeminiProvider:
         return genai_mod, types_mod
 
     def _build_http_options(self, types_mod: Any | None) -> Any:
+        if int(self._settings.gemini_max_retries) != 0:
+            raise ValueError("Gemini SDK automatic retries must remain disabled (gemini_max_retries=0 -> attempts=1).")
+        attempts = 1 + int(self._settings.gemini_max_retries)
         if types_mod is not None and hasattr(types_mod, "HttpOptions") and hasattr(types_mod, "HttpRetryOptions"):
             return types_mod.HttpOptions(
                 timeout=self.timeout_ms,
-                retry_options=types_mod.HttpRetryOptions(attempts=1),
+                retry_options=types_mod.HttpRetryOptions(attempts=attempts),
             )
         return build_gemini_http_options(self.timeout_ms)
 
@@ -174,7 +177,13 @@ class GeminiProvider:
                 actual_model=request.model,
                 http_status=None,
                 pricing_known=(request.model in self.pricing_map),
-                error=redact_text(f"Gemini SDK unavailable: {exc}", secrets),
+                error=redact_text(
+                    "Optional Gemini SDK ('google-genai') is missing. "
+                    "Install with 'pip install -r automation/requirements-gemini.txt' "
+                    "(note: collection-only, Mistral, and CSV QA work with requirements-core.txt). "
+                    f"Details: {exc}",
+                    secrets,
+                ),
                 error_type="missing_sdk",
             )
 

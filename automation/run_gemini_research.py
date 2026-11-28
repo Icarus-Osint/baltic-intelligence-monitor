@@ -64,11 +64,45 @@ from osint_agent.pipeline import (  # noqa: E402
     enrich_candidates,
     execute_batched_structured_pipeline,
     extract_checkpoint_context,
+    resolve_default_max_total_cost,
+    run_offline_replay_pipeline,
     select_stratified_sample,
     slugify_model,
 )
 from osint_agent.providers.base import ProviderRequest  # noqa: E402
 from osint_agent.providers.gemini import GeminiProvider  # noqa: E402
+
+__all__ = [
+    "BATCH_SIZE_DEFAULT",
+    "CONFIG_DIR",
+    "ENV_FILE",
+    "GDELT_URL",
+    "INBOX_DIR",
+    "LOG_DIR",
+    "MAX_PAGES_TO_INSPECT",
+    "MAX_PER_QUERY",
+    "MAX_TOKENS_DEFAULT",
+    "MAX_UNIQUE_CANDIDATES",
+    "MODEL_DEFAULT",
+    "PAGE_TEXT_LIMIT",
+    "PROMPT_FILE",
+    "ROOT",
+    "SEARCHES",
+    "TZ",
+    "USER_AGENT",
+    "build_gemini_http_options",
+    "build_model_prompt",
+    "date_window",
+    "gdelt_search",
+    "genai",
+    "inspect_page",
+    "main",
+    "normalize_url",
+    "output_path",
+    "parse_args",
+    "setup_logging",
+    "walk_jsonld",
+]
 
 _BASE_SETTINGS = load_settings(AUTOMATION_DIR)
 ROOT = _BASE_SETTINGS.root_dir
@@ -158,7 +192,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=BATCH_SIZE_DEFAULT, help="Candidates per batch in structured mode")
     parser.add_argument("--max-tokens", type=int, default=MAX_TOKENS_DEFAULT, help="Max output tokens per batch in structured mode")
     parser.add_argument("--max-total-cost", type=float, default=None, help="Cumulative cost ceiling in USD (defaults to pricing.json)")
-    parser.add_argument("--allow-unknown-pricing", action="store_true", help="Explicitly allow structured Gemini execution when pricing.json has no verified rate")
+    parser.add_argument("--allow-unknown-pricing", action="store_true", help="Explicitly approve execution without verified pricing.json rates (does NOT guarantee free-tier usage)")
     parser.add_argument("--stop-on-critical-provenance", action="store_true", help="Halt remaining structured batches on malformed JSON or URL/candidate_id provenance failure")
     return parser.parse_args(argv)
 
@@ -238,55 +272,31 @@ def _run_structured_mode(
         if not args.replay_json.exists():
             logging.error("Replay JSON dosyası bulunamadı: %s", args.replay_json)
             return 2
-        saved_raw_content = args.replay_json.read_text(encoding="utf-8")
         replay_prefix = f"{prefix_base}_local_validation"
-        batch_dir = allocate_batch_dir(INBOX_DIR, replay_prefix, run_date, TZ)
-
-        def replay_completion(_m: list[dict[str, str]], b_idx: int, _b_cands: list[dict[str, Any]]) -> tuple[int, dict[str, Any], str]:
-            if b_idx != 1:
-                return 400, {}, "Replay only supports matching batch size covering saved JSON"
-            return (
-                200,
-                {
-                    "model": model,
-                    "choices": [{"finish_reason": "stop", "message": {"content": saved_raw_content}}],
-                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-                },
-                "",
-            )
-
-        effective_batch_size = max(len(selected), args.batch_size)
-        is_legacy_replay = '"candidate_id"' not in saved_raw_content
-        consolidated, audit, exit_code = execute_batched_structured_pipeline(
+        consolidated, audit, out_json, out_audit, out_md, exit_code = run_offline_replay_pipeline(
+            replay_json_path=args.replay_json,
+            inbox_dir=INBOX_DIR,
+            prefix_base=replay_prefix,
+            tz=TZ,
             template=template,
             selected=selected,
             start_date=start_date,
             end_date=end_date,
             run_date=run_date,
             model=model,
-            batch_size=effective_batch_size,
+            batch_size=args.batch_size,
             max_tokens=args.max_tokens,
             max_total_cost=max_total_cost,
-            batch_dir=batch_dir,
-            completion_fn=replay_completion,
             mode_label="Gemini Local Replay Validation (0 API call)",
-            input_label=f"{input_label} | replay={args.replay_json}",
+            input_label=input_label,
             total_pool_count=total_pool_count,
             is_sample=is_sample,
-            allow_legacy_url_lookup=is_legacy_replay,
             provider_name="gemini",
             pricing_map=pricing_map,
-            is_offline_replay=True,
             coverage_gaps=coverage_gaps,
             guardrails=guardrails_cfg,
             schema_version="gemini_osint_v3_candidate_id",
         )
-        out_json = output_path(replay_prefix, run_date, "json")
-        out_audit = output_path(f"{replay_prefix}_audit", run_date, "json")
-        out_md = output_path(replay_prefix, run_date, "md")
-        write_json_atomic(out_json, consolidated)
-        write_json_atomic(out_audit, audit)
-        write_text_atomic(out_md, render_consolidated_markdown(consolidated, audit))
         logging.info("GEMINI_REPLAY_DONE: accounting=%s files=(%s, %s, %s)", consolidated["accounting"]["accounting_check_passed"], out_json, out_audit, out_md)
         return exit_code
 
@@ -358,7 +368,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     pricing_map = dict(pricing_cfg.model_pricing_per_m)
-    max_total_cost = float(args.max_total_cost) if args.max_total_cost is not None else pricing_cfg.default_max_total_cost_usd
+    max_total_cost = float(args.max_total_cost) if args.max_total_cost is not None else resolve_default_max_total_cost(cfg, pricing_cfg)
     is_offline_action = bool(args.dry_run or args.replay_json is not None)
 
     api_key = ""
