@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 from tests.helpers import AUTOMATION_DIR, ROOT, OfflineTestCase
@@ -81,3 +84,49 @@ class PublicationHygieneTests(OfflineTestCase):
         ):
             content = (ROOT / Path(rel)).read_text(encoding="utf-8")
             self.assertNotRegex(content, _PERSONAL_PATH_RE, rel)
+
+    def test_offline_ci_gemini_absence_check_handles_all_three_cases(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "offline-ci.yml").read_text(encoding="utf-8")
+        m = re.search(r'python -B -c "(import importlib\.util, sys.*?)"\n', workflow, re.DOTALL)
+        self.assertIsNotNone(m, "Could not locate Gemini SDK check snippet in offline-ci.yml")
+        ci_snippet = m.group(1)
+
+        def run_isolated(pkg_root: Path) -> subprocess.CompletedProcess[str]:
+            # Strip site-packages/dist-packages so installed dev extras never mask Case 1 / Case 2.
+            wrapper = (
+                "import importlib, sys\n"
+                "sys.path[:] = [p for p in sys.path if 'site-packages' not in p and 'dist-packages' not in p]\n"
+                f"sys.path.insert(0, {repr(str(pkg_root))})\n"
+                "importlib.invalidate_caches()\n"
+                f"{ci_snippet}"
+            )
+            return subprocess.run(
+                [sys.executable, "-B", "-I", "-c", wrapper],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+
+        # Case 1: No google package installed at all -> must pass cleanly (0)
+        no_google_dir = self.tmp_dir / "site_no_google"
+        no_google_dir.mkdir()
+        p1 = run_isolated(no_google_dir)
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        self.assertIn("Core env clean on Python", p1.stdout)
+
+        # Case 2: google namespace package present without google.genai -> must pass cleanly (0)
+        ns_only_dir = self.tmp_dir / "site_ns_only"
+        (ns_only_dir / "google").mkdir(parents=True)
+        p2 = run_isolated(ns_only_dir)
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertIn("Core env clean on Python", p2.stdout)
+
+        # Case 3: google.genai installed -> CI safeguard MUST fail cleanly (non-zero + AssertionError)
+        with_genai_dir = self.tmp_dir / "site_with_genai"
+        genai_pkg = with_genai_dir / "google" / "genai"
+        genai_pkg.mkdir(parents=True)
+        (genai_pkg / "__init__.py").write_text("# dummy genai\n", encoding="utf-8")
+        p3 = run_isolated(with_genai_dir)
+        self.assertNotEqual(p3.returncode, 0)
+        self.assertIn("google.genai must not be installed in core CI", p3.stderr)

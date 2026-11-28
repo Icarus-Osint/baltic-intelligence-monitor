@@ -54,7 +54,13 @@ jobs:
             echo "ERROR: automation/.env must never exist in repository checkout"
             exit 1
           fi
-          python -B -c "import importlib.util, sys; assert importlib.util.find_spec('google.genai') is None, 'google.genai must not be installed in core CI'; print('Core env clean on Python', sys.version)"
+          python -B -c "import importlib.util, sys
+try:
+    spec = importlib.util.find_spec('google.genai')
+except ModuleNotFoundError:
+    spec = None
+assert spec is None, 'google.genai must not be installed in core CI'
+print('Core env clean on Python', sys.version)"
 
       - name: Verify canonical Mistral production profile (0 API calls)
         env:
