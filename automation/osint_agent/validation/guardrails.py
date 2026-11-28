@@ -39,17 +39,16 @@ def _matches_alias_token(entry_norm: str, alias: str) -> bool:
     return bool(re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", entry_norm, re.UNICODE))
 
 
-def check_geographic_grounding(
+def evaluate_geographic_grounding(
     geo_list: Any,
     cand: dict[str, Any],
     *,
     guardrails: GuardrailsConfig | None = None,
-) -> list[str]:
-    """Reject ungrounded country claims when article title/page text lack evidence (excludes publisher country)."""
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    """Partition geographic claims into grounded vs quarantined and flag publisher-country confusion."""
     cfg = resolve_guardrails(guardrails)
-    errors: list[str] = []
     if not isinstance(geo_list, list) or not geo_list:
-        return ["missing_or_empty_geographic_relevance"]
+        return [], [], ["missing_or_empty_geographic_relevance"], []
 
     haystack = _normalize_unicode_text(" ".join([
         str(cand.get("title") or ""),
@@ -59,17 +58,147 @@ def check_geographic_grounding(
 
     alias_map = cfg.geographic_canonical_aliases
     evidence_patterns = cfg.geographic_evidence_patterns
+    src_country_norm = _normalize_unicode_text(cand.get("source_country") or "").casefold()
+    src_canonical = alias_map.get(src_country_norm, "") if src_country_norm else ""
+    if not src_canonical and src_country_norm:
+        for alias, canonical in alias_map.items():
+            if _matches_alias_token(src_country_norm, alias):
+                src_canonical = canonical
+                break
+
+    grounded: list[str] = []
+    quarantined: list[str] = []
+    errors: list[str] = []
+    publisher_country_flags: list[str] = []
+
     for entry in geo_list:
-        entry_norm = _normalize_unicode_text(entry).casefold()
+        entry_str = _normalize_unicode_text(entry)
+        entry_norm = entry_str.casefold()
         checked_canonicals: set[str] = set()
+        entry_failed = False
+        matched_publisher_country = bool(src_country_norm and entry_norm == src_country_norm)
         for alias, canonical in alias_map.items():
             if canonical in checked_canonicals or canonical not in evidence_patterns:
                 continue
             if _matches_alias_token(entry_norm, alias):
                 checked_canonicals.add(canonical)
+                if src_canonical and canonical == src_canonical:
+                    matched_publisher_country = True
                 if not evidence_patterns[canonical].search(haystack):
                     errors.append(f"ungrounded_country:{entry}")
+                    entry_failed = True
+        if entry_failed:
+            quarantined.append(entry_str)
+            if matched_publisher_country:
+                publisher_country_flags.append(f"publisher_country_treated_as_article_geography:{entry_str}")
+        elif entry_str:
+            grounded.append(entry_str)
+
+    return grounded, quarantined, errors, publisher_country_flags
+
+
+def check_geographic_grounding(
+    geo_list: Any,
+    cand: dict[str, Any],
+    *,
+    guardrails: GuardrailsConfig | None = None,
+) -> list[str]:
+    """Reject ungrounded country claims when article title/page text lack evidence (excludes publisher country)."""
+    _, _, errors, _ = evaluate_geographic_grounding(geo_list, cand, guardrails=guardrails)
     return errors
+
+
+_UNKNOWN_DATE_VALUE_SET: frozenset[str] = frozenset({
+    "belirlenemedi",
+    "unknown",
+    "undated",
+    "n/a",
+    "belirtilmedi",
+    "canlı doğrulanamadı",
+    "not verified",
+})
+
+
+def validate_event_date_provenance(
+    raw_event_date: Any,
+    cand: dict[str, Any],
+) -> tuple[str, str, list[str], list[str]]:
+    """Reject GDELT seen dates or uninspected dates without textual or page publication evidence."""
+    raw_clean = _normalize_unicode_text(raw_event_date) or "Belirlenemedi"
+    if raw_clean.casefold() in _UNKNOWN_DATE_VALUE_SET:
+        return "Belirlenemedi", raw_clean, [], []
+
+    gdelt_raw = str(cand.get("gdelt_seen_date") or "").strip()
+    gdelt_seen_iso = ""
+    if len(gdelt_raw) >= 8 and gdelt_raw[:8].isdigit():
+        gdelt_seen_iso = f"{gdelt_raw[:4]}-{gdelt_raw[4:6]}-{gdelt_raw[6:8]}"
+    else:
+        m_seen = re.search(r"(\d{4}-\d{2}-\d{2})", gdelt_raw)
+        if m_seen:
+            gdelt_seen_iso = m_seen.group(1)
+
+    is_inspected = CandidateRecord.from_dict(cand).inspection_state == "inspected"
+    pub_from_page = str(cand.get("publication_date_from_page") or "").strip()
+    haystack_raw = " ".join([
+        str(cand.get("title") or ""),
+        str(cand.get("page_title") or ""),
+        str(cand.get("page_text_excerpt") or ""),
+    ])
+
+    m_iso = re.match(r"^(\d{4})-(\d{2})-(\d{2})", raw_clean)
+    if m_iso:
+        yyyy, mm, dd = m_iso.groups()
+        iso_str = f"{yyyy}-{mm}-{dd}"
+        day_i, mon_i = int(dd), int(mm)
+        date_tokens = (
+            iso_str,
+            f"{dd}.{mm}.{yyyy}",
+            f"{day_i}.{mon_i}.{yyyy}",
+            f"{dd}/{mm}/{yyyy}",
+            f"{day_i}/{mon_i}/{yyyy}",
+            f"{yyyy}.{mm}.{dd}",
+        )
+        has_text_date = any(tok in haystack_raw for tok in date_tokens) or bool(
+            re.search(rf"(?<!\d){day_i}\.?\s+[A-Za-zÀ-žА-Яа-я]+\s+{yyyy}(?!\d)", haystack_raw)
+        )
+        matches_page_pub = is_inspected and bool(pub_from_page) and pub_from_page.startswith(iso_str)
+        if has_text_date or matches_page_pub:
+            return raw_clean, raw_clean, [], []
+
+        if (not is_inspected) or (gdelt_seen_iso and iso_str == gdelt_seen_iso):
+            if gdelt_seen_iso and iso_str == gdelt_seen_iso:
+                corr = f"event_date_locked_to_Belirlenemedi(unverified_gdelt_seen_date:{raw_clean})"
+            else:
+                corr = f"event_date_locked_to_Belirlenemedi(uninspected_no_date_evidence:{raw_clean})"
+            return "Belirlenemedi", raw_clean, [corr], ["event_date_inferred_without_evidence"]
+        return raw_clean, raw_clean, [], []
+
+    if not is_inspected and raw_clean.casefold() not in haystack_raw.casefold():
+        return (
+            "Belirlenemedi",
+            raw_clean,
+            [f"event_date_locked_to_Belirlenemedi(uninspected_no_date_evidence:{raw_clean})"],
+            ["event_date_inferred_without_evidence"],
+        )
+    return raw_clean, raw_clean, [], []
+
+
+def align_relevance_explanation(
+    raw_relevance: str,
+    raw_tier: str,
+    enforced_tier: str,
+    guardrail_note: str,
+    *,
+    guardrails: GuardrailsConfig | None = None,
+) -> str:
+    """Ensure final thesis_relevance explanation matches the enforced tier when downgraded."""
+    clean_raw = normalize_space(raw_relevance)
+    if not enforced_tier or raw_tier == enforced_tier:
+        return clean_raw
+    cfg = resolve_guardrails(guardrails)
+    tier_tr = cfg.relevance_tier_labels_tr.get(enforced_tier, enforced_tier)
+    note_part = f" {guardrail_note.strip()}" if guardrail_note.strip() else ""
+    return f"Nihai doğrulanmış düzey: {enforced_tier} ({tier_tr}).{note_part} [Modelin özgün gerekçesi ({raw_tier}): {clean_raw}]"
 
 
 def infer_thesis_relevance_tier(

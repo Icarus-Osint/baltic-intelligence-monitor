@@ -10,14 +10,17 @@ from typing import Any
 from ..config_loader import GuardrailsConfig
 from ..models import CandidateRecord, assign_candidate_ids
 from .guardrails import (
+    align_relevance_explanation,
     check_access_narrative_consistency,
     check_geographic_grounding,
+    evaluate_geographic_grounding,
     evaluate_thesis_relevance_guardrail,
     expected_page_access_verification_status,
     infer_thesis_relevance_tier,
     is_official_source_domain,
     normalize_space,
     resolve_guardrails,
+    validate_event_date_provenance,
 )
 
 
@@ -84,14 +87,33 @@ def make_non_valid_entry(
     raw_model_record: dict[str, Any] | None = None,
     *,
     guardrails: GuardrailsConfig | None = None,
+    extra_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    entry = build_input_snapshot(cand, guardrails=guardrails)
+    cfg = resolve_guardrails(guardrails)
+    entry = build_input_snapshot(cand, guardrails=cfg)
     entry.update({
         "batch_index": batch_index,
         "reasons": list(reasons),
     })
     if raw_model_record is not None:
         entry["raw_model_record"] = raw_model_record
+        if "geographic_relevance" in raw_model_record:
+            grounded_geo, quarantined_geo, geo_errs, pub_flags = evaluate_geographic_grounding(
+                raw_model_record.get("geographic_relevance"),
+                cand,
+                guardrails=cfg,
+            )
+            entry["geographic_relevance_model"] = list(raw_model_record.get("geographic_relevance") or [])
+            entry["geographic_relevance_grounded"] = grounded_geo
+            entry["quarantined_geographic_claims"] = quarantined_geo
+            hard_errs = list(geo_errs) + list(pub_flags)
+            for r in reasons:
+                if r.startswith(("verification_violation:", "verification_access_mismatch:", "source_type_violation:", "primary_official_document_violation")):
+                    hard_errs.append(r)
+            if hard_errs:
+                entry["hard_errors"] = list(dict.fromkeys(hard_errs))
+    if extra_fields:
+        entry.update(extra_fields)
     return entry
 
 
@@ -187,9 +209,17 @@ def lock_and_validate_record(
         )
         corrections.append(f"publisher_country_locked:{got_country}->{exp_country}")
 
-    geo_errs = check_geographic_grounding(rec.get("geographic_relevance"), cand, guardrails=cfg)
+    grounded_geo, quarantined_geo, geo_errs, pub_country_flags = evaluate_geographic_grounding(
+        rec.get("geographic_relevance"),
+        cand,
+        guardrails=cfg,
+    )
     for ge in geo_errs:
         audit["geographic_errors"].append(f"{rec_label}:{ge}")
+        rejection_reasons.append(f"geographic_grounding_error:{ge}")
+    for pf in pub_country_flags:
+        audit["geographic_errors"].append(f"{rec_label}:{pf}")
+        rejection_reasons.append(pf)
 
     model_orig_title = str(rec.get("original_title") or "").strip()
     model_norm_title = str(rec.get("normalized_title") or "").strip()
@@ -219,6 +249,15 @@ def lock_and_validate_record(
                 )
                 corrections.append("publication_date_locked_to_Belirlenemedi")
 
+    final_event_date, model_event_date, event_date_corrs, event_date_flags = validate_event_date_provenance(
+        rec.get("event_date"),
+        cand,
+    )
+    for edc in event_date_corrs:
+        audit["provenance_corrections"].append(f"{rec_label}:{edc}")
+        corrections.append(edc)
+    review_flags.extend(event_date_flags)
+
     # Thesis relevance tier extraction and deterministic guardrail
     inferred_tier, tier_ok = infer_thesis_relevance_tier(rec, guardrails=cfg)
     if not tier_ok and str(rec.get("thesis_relevance_tier") or "").strip():
@@ -229,6 +268,15 @@ def lock_and_validate_record(
     )
     for tw in tier_warnings:
         audit["relevance_overclaim_warnings"].append(f"{rec_label}:{tw}({cid_or_url})")
+
+    raw_relevance_text = str(rec.get("thesis_relevance") or "").strip()
+    aligned_relevance_text = align_relevance_explanation(
+        raw_relevance_text,
+        inferred_tier,
+        enforced_tier,
+        guardrail_note,
+        guardrails=cfg,
+    )
 
     if rejection_reasons:
         return None, rejection_reasons
@@ -253,10 +301,11 @@ def lock_and_validate_record(
         "publication_date": snapshot["publication_date"],
         "gdelt_seen_date": snapshot["gdelt_seen_date"],
         "discovery_category": snapshot["discovery_category"],
-        "event_date": str(rec.get("event_date") or "Belirlenemedi").strip(),
+        "event_date": final_event_date,
+        "event_date_model": model_event_date,
         "source_type": got_type,
         "is_primary_official_document": is_primary,
-        "geographic_relevance": list(rec.get("geographic_relevance") or []),
+        "geographic_relevance": grounded_geo or list(rec.get("geographic_relevance") or []),
         "inspection_state": snapshot["inspection_state"],
         "page_access_status": snapshot["page_access_status"],
         "page_access_verification_status": snapshot["page_access_verification_status"],
@@ -268,7 +317,8 @@ def lock_and_validate_record(
         "thesis_relevance_tier_model": inferred_tier,
         "thesis_relevance_tier": enforced_tier,
         "thesis_relevance_tier_tr": cfg.relevance_tier_labels_tr.get(enforced_tier, enforced_tier),
-        "thesis_relevance": str(rec.get("thesis_relevance") or "").strip(),
+        "thesis_relevance": aligned_relevance_text,
+        "thesis_relevance_model": raw_relevance_text,
         "relevance_guardrail_note": guardrail_note,
         "reliability_notes": str(rec.get("reliability_notes") or "").strip(),
         "provenance_corrections": corrections,

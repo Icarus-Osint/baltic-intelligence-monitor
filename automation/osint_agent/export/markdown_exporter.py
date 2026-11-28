@@ -78,7 +78,14 @@ def render_consolidated_markdown(consolidated: dict[str, Any], audit: dict[str, 
             f"completion=`{_fmt_token(meta.get('completion_tokens'))}`, total=`{_fmt_token(meta.get('total_tokens'))}` | "
             f"maliyet=`{_fmt_cost(meta)}` (tavan=`${meta.get('max_total_cost_usd')}`)"
         ),
-        f"- **Tam Aday Muhasebesi:** doğrulanan=`{acc['validated_count']}`, reddedilen/eksik=`{acc['rejected_or_incomplete_count']}`, işlenmeyen=`{acc['unprocessed_count']}` | invariant=`{'PASS' if acc['accounting_check_passed'] else 'FAIL'}`",
+        (
+            f"- **Tam Aday Muhasebesi:** ayrıştırılan=`{acc.get('parsed_record_count', acc['validated_count'] + acc['rejected_or_incomplete_count'])}`, "
+            f"doğrulanan=`{acc['validated_count']}` (temiz=`{acc.get('clean_validated_count', acc['validated_count'])}`, "
+            f"inceleme_gerekli=`{acc.get('review_required_count', counts.get('review_flagged_records', 0))}`), "
+            f"reddedilen/eksik=`{acc['rejected_or_incomplete_count']}` (hard_hata=`{acc.get('unresolved_hard_error_count', 0)}`), "
+            f"işlenmeyen=`{acc['unprocessed_count']}` | hesaplanan=`{acc['accounted_total']}/{acc['total_input_candidates']}` "
+            f"| invariant=`{'PASS' if acc['accounting_check_passed'] else 'FAIL'}`"
+        ),
         f"- **Tez İlişki Dağılımı:** `Direct={tiers.get('Direct', 0)}`, `Indirect={tiers.get('Indirect', 0)}`, `Background={tiers.get('Background', 0)}`, `Irrelevant={tiers.get('Irrelevant', 0)}` (koruma düşürmesi=`{counts['relevance_overclaims_downgraded']}`)",
     ]
     if insp_counts:
@@ -171,7 +178,9 @@ def render_consolidated_markdown(consolidated: dict[str, Any], audit: dict[str, 
         lines.extend(["---", "", f"## Reddedilen veya Eksik Kayıtlar ({len(consolidated['rejected_or_incomplete_records'])})", ""])
         for item in consolidated["rejected_or_incomplete_records"]:
             cpref = f"[{item['candidate_id']}] " if item.get("candidate_id") else ""
-            lines.append(f"- **{cpref}{item['original_title']}** ({item['original_url']}) — Nedenler: `{', '.join(item['reasons'])}`")
+            q_geo = item.get("quarantined_geographic_claims") or []
+            q_note = f" | Karantinadaki Coğrafi İddialar: `{', '.join(q_geo)}`" if q_geo else ""
+            lines.append(f"- **{cpref}{item['original_title']}** ({item['original_url']}) — Nedenler: `{', '.join(item['reasons'])}`{q_note}")
         lines.append("")
 
     if consolidated["unprocessed_records"]:

@@ -14,6 +14,8 @@ def compute_accounting_summary(
     validated_records: Sequence[dict[str, Any]],
     rejected_records: Sequence[dict[str, Any]],
     unprocessed_records: Sequence[dict[str, Any]],
+    *,
+    parsed_record_count: int | None = None,
 ) -> dict[str, Any]:
     total_input = len(selected_candidates)
     all_accounted = list(validated_records) + list(rejected_records) + list(unprocessed_records)
@@ -31,10 +33,26 @@ def compute_accounting_summary(
         and len(set(val_cids)) == len(set(input_cids))
         and set(val_cids) == set(input_cids)
     )
+    review_req_count = sum(1 for r in validated_records if r.get("needs_review"))
+    clean_val_count = len(validated_records) - review_req_count
+    unresolved_hard = sum(
+        1
+        for r in rejected_records
+        if r.get("hard_errors") or r.get("quarantined_geographic_claims")
+    )
+    resolved_parsed = (
+        int(parsed_record_count)
+        if parsed_record_count is not None
+        else len(validated_records) + sum(1 for r in rejected_records if r.get("raw_model_record") is not None)
+    )
     return {
         "total_input_candidates": total_input,
+        "parsed_record_count": resolved_parsed,
         "validated_count": len(validated_records),
+        "clean_validated_count": clean_val_count,
+        "review_required_count": review_req_count,
         "rejected_or_incomplete_count": len(rejected_records),
+        "unresolved_hard_error_count": unresolved_hard,
         "unprocessed_count": len(unprocessed_records),
         "accounted_total": len(all_accounted),
         "accounting_check_passed": url_match and cid_match,
@@ -97,16 +115,28 @@ def synthesize_consolidated_output(
     else:
         raw_model_exec_summary = ""
 
+    parsed_count = sum(int(b.get("audit", {}).get("returned_record_count", 0)) for b in batch_outcomes)
+    accounting = compute_accounting_summary(
+        selected_candidates,
+        validated_records,
+        rejected_records,
+        unprocessed_records,
+        parsed_record_count=parsed_count,
+    )
+
     mode_prefix = (
         "Çevrimdışı tekrar doğrulama özeti (0 ek API maliyeti): "
         if meta_info.get("execution_mode") == "offline_replay"
         else ""
     )
     exec_summary = (
-        f"{mode_prefix}Toplam {len(selected_candidates)} aday kaydın {len(validated_records)} adedi doğrulamadan geçti "
-        f"(Doğrudan/Direct: {tier_counts.get('Direct', 0)}, Dolaylı/Indirect: {tier_counts.get('Indirect', 0)}, "
+        f"{mode_prefix}Toplam {len(selected_candidates)} aday kaydın {accounting['parsed_record_count']} tanesi model çıktısından ayrıştırıldı; "
+        f"{len(validated_records)} adedi doğrulamadan geçti "
+        f"(temiz={accounting['clean_validated_count']}, inceleme_gerekli={accounting['review_required_count']}; "
+        f"Doğrudan/Direct: {tier_counts.get('Direct', 0)}, Dolaylı/Indirect: {tier_counts.get('Indirect', 0)}, "
         f"Arka plan/Background: {tier_counts.get('Background', 0)}, İlgisiz/Irrelevant: {tier_counts.get('Irrelevant', 0)}); "
-        f"{len(rejected_records)} kayıt reddedildi/eksik işaretlendi, "
+        f"{len(rejected_records)} kayıt reddedildi/eksik işaretlendi "
+        f"(çözülmemiş_hard_hata={accounting['unresolved_hard_error_count']}), "
         f"{len(unprocessed_records)} kayıt işlenmeden ayrıldı. "
         f"Sayfa denetim durumu: inspected={inspection_counts['inspected']}, "
         f"not_inspected={inspection_counts['not_inspected']}, inaccessible={inspection_counts['inaccessible']}. "
@@ -162,10 +192,6 @@ def synthesize_consolidated_output(
             "Estonya/Letonya parlamento (Riigikogu, Saeima), bakanlık ve resmî mevzuat portalları "
             "(riigiteataja.ee, likumi.lv) haricî resmî doğrulama ile tamamlanmalıdır."
         )
-    )
-
-    accounting = compute_accounting_summary(
-        selected_candidates, validated_records, rejected_records, unprocessed_records
     )
 
     schema_ver = str(meta_info.get("schema_version") or "mistral_osint_v3_candidate_id")

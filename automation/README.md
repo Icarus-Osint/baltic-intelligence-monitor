@@ -1,8 +1,8 @@
 # Baltic OSINT Research Agent — Analyst & Architecture Guide
 
-Automated multi-stage Open-Source Intelligence (OSINT) discovery, provenance-locked triage, and CSV quality-assurance pipeline supporting independent GDELT collection, pluggable LLM analysis (`Mistral` and `Gemini`), deterministic safeguard validation, and strict 15-column final CSV verification.
+Automated multi-stage Open-Source Intelligence (OSINT) discovery, provenance-locked triage, and CSV quality-assurance pipeline supporting independent GDELT collection, pluggable LLM analysis (**Mistral as the sole proposed active production provider** using `mistral-small-latest`, with the standalone Gemini adapter/tests preserved for archival regression parity only), deterministic safeguard validation, and strict 15-column final CSV verification.
 
-> **Research Integrity Principle:** Automated pipelines perform **Stage 1 source discovery, page-access pre-checks, and triage only**. Neither HTTP 200 responses nor LLM classifications ever prove factual accuracy or grant `"Verified"` status. Independent primary verification remains mandatory before curated CSV publication.
+> **Research Integrity Principle:** Automated pipelines perform **Stage 1 source discovery, page-access pre-checks, and triage only**. Neither HTTP 200 responses nor LLM classifications ever prove factual accuracy or grant `"Verified"` status. Records with unresolved hard geographic/provenance errors are quarantined into `rejected_or_incomplete_records` and blocked from final CSV export. Independent primary verification remains mandatory before curated CSV publication.
 
 ---
 
@@ -106,25 +106,22 @@ cd automation
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 
-# Option A: Full install (default, identical to setup.bat)
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-
-# Option B: Core-only install (GDELT collection + Mistral + CSV QA, without Gemini SDK)
+# Option A (Proposed Mistral-Only Production Profile — NO Gemini SDK / Google billing needed):
 .\.venv\Scripts\python.exe -m pip install -r requirements-core.txt
 
-# Option C: Upgrade a core-only environment to add Gemini later
-.\.venv\Scripts\python.exe -m pip install -r requirements-gemini.txt
+# Option B (Full Archive / Dev Parity Install, includes optional google-genai SDK):
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
-Windows non-developers can simply double-click `automation\setup.bat` (installs `requirements.txt` and copies `.env.example` to `.env`).
+> **Mistral-Only Production Profile:** Production weekly automation uses `requirements-core.txt` and `MISTRAL_API_KEY` (`mistral-small-latest`). Neither `google-genai` nor `GEMINI_API_KEY` is required. The Gemini adapter and tests remain preserved for archival regression parity only (zero automatic fallback).
 
 ---
 
 ## 4. Safe API Credential Management
 
 1. Copy `automation/.env.example` to `automation/.env`.
-2. Fill in ONLY the keys needed for your workflow (`GEMINI_API_KEY` and/or `MISTRAL_API_KEY`).
+2. Fill in `MISTRAL_API_KEY` for active Mistral-only production runs (keep `GEMINI_API_KEY` optional/unused).
 3. **Never** commit `automation/.env` or paste API tokens inside `config/*.json` (`config_loader.py` blocks credential keys/tokens in JSON configs at startup).
-4. Missing credentials for an **unused** provider never stop unrelated commands (e.g., `collect_osint_sources.py` and `validate_osint_csv.py` require zero API keys).
+4. Missing credentials for an **unused** provider never stop unrelated commands (`collect_osint_sources.py`, `validate_osint_csv.py`, and `run_mistral_research.py` never require `GEMINI_API_KEY`).
 
 ---
 

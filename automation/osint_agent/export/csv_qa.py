@@ -246,9 +246,9 @@ def _has_traceable_reconciliation_evidence(rec: dict[str, Any]) -> bool:
 
 def _extract_inventory_context(
     inventory_data: dict[str, Any] | None,
-) -> tuple[set[str], set[str], dict[str, Any], list[dict[str, Any]], str, int | None, tuple[str, str] | None]:
+) -> tuple[set[str], set[str], set[str], set[str], dict[str, Any], list[dict[str, Any]], str, int | None, tuple[str, str] | None]:
     if not inventory_data:
-        return set(), set(), {}, [], "not_checked", None, None
+        return set(), set(), set(), set(), {}, [], "not_checked", None, None
 
     raw_urls: set[str] = set()
     norm_urls: set[str] = set()
@@ -275,6 +275,27 @@ def _extract_inventory_context(
                 if isinstance(item, dict):
                     for key in ("url", "final_url", "original_url"):
                         add_url(item.get(key))
+
+    rejected_raw_urls: set[str] = set()
+    rejected_norm_urls: set[str] = set()
+    for rej in inventory_data.get("rejected_or_incomplete_records") or []:
+        if not isinstance(rej, dict) or rej.get("hard_errors_resolved") is True:
+            continue
+        has_hard = bool(
+            rej.get("hard_errors")
+            or rej.get("quarantined_geographic_claims")
+            or rej.get("reasons")
+        )
+        if not has_hard:
+            continue
+        for key in ("original_url", "url", "final_url"):
+            u = str(rej.get(key) or "").strip()
+            if u:
+                rejected_raw_urls.add(u)
+                rejected_raw_urls.add(u.rstrip("/"))
+                nu = normalize_url_for_comparison(u)
+                if nu:
+                    rejected_norm_urls.add(nu)
 
     has_coverage_metadata = (
         "collector_diagnostics" in inventory_data
@@ -305,10 +326,21 @@ def _extract_inventory_context(
         "candidate_count": len(inventory_data.get("candidates") or []),
         "overflow_count": len(inventory_data.get("overflow_candidates") or []),
         "duplicate_count": len(inventory_data.get("duplicate_candidates") or []),
+        "rejected_hard_error_count": len(rejected_norm_urls or rejected_raw_urls),
         "coverage_status": coverage_status,
         "coverage_gap_count": coverage_gap_count,
     }
-    return raw_urls, norm_urls, inv_summary, coverage_gaps, coverage_status, coverage_gap_count, window_bounds
+    return (
+        raw_urls,
+        norm_urls,
+        rejected_raw_urls,
+        rejected_norm_urls,
+        inv_summary,
+        coverage_gaps,
+        coverage_status,
+        coverage_gap_count,
+        window_bounds,
+    )
 
 
 def validate_csv_rows(
@@ -327,7 +359,7 @@ def validate_csv_rows(
     formula_cells: list[str] = []
     ver_counts: dict[str, int] = {status: 0 for status in sorted(ALLOWED_CSV_VERIFICATION_STATUSES)}
 
-    raw_inv_urls, norm_inv_urls, inv_summary, coverage_gaps, coverage_status, coverage_gap_count, window_bounds = (
+    raw_inv_urls, norm_inv_urls, rej_raw_urls, rej_norm_urls, inv_summary, coverage_gaps, coverage_status, coverage_gap_count, window_bounds = (
         _extract_inventory_context(inventory_data)
     )
     if coverage_status == "unknown_legacy_inventory":
@@ -398,6 +430,15 @@ def validate_csv_rows(
         seen_raw_urls.add(url)
         if norm_u:
             seen_norm_urls.add(norm_u)
+
+        if rej_raw_urls and (
+            url in rej_raw_urls
+            or url.rstrip("/") in rej_raw_urls
+            or (bool(norm_u) and norm_u in rej_norm_urls)
+        ):
+            errors.append(
+                f"Row {row_num}: record with unresolved hard/quarantine errors cannot enter final CSV '{url}'"
+            )
 
         if raw_inv_urls:
             in_inv = (url in raw_inv_urls) or (url.rstrip("/") in raw_inv_urls) or (bool(norm_u) and norm_u in norm_inv_urls)
@@ -568,6 +609,17 @@ def export_reconciled_csv(
 
     raw_rows: list[list[str]] = [list(EXPECTED_CSV_COLUMNS)]
     for idx, rec in enumerate(records, start=1):
+        # Refuse exporting records carrying unresolved hard/quarantine errors
+        has_unresolved_hard = bool(
+            rec.get("hard_errors")
+            or rec.get("unresolved_hard_errors")
+            or rec.get("quarantined_geographic_claims")
+        )
+        if has_unresolved_hard and rec.get("hard_errors_resolved") is not True:
+            raise ValueError(
+                f"Record #{idx}: cannot export record with unresolved hard/quarantine errors to final CSV."
+            )
+
         # Refuse exporting unverified Stage 1 records or bare booleans without traceable evidence as 'Verified'
         ver_status = str(rec.get("Verification_Status") or rec.get("verification_status") or "").strip()
         factual_stage = str(rec.get("factual_claim_verification_status") or "").strip().lower()

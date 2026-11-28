@@ -1,6 +1,28 @@
-# Deployment & Controlled Live Acceptance Plan (Planning Document Only)
+# Deployment & Controlled Live Acceptance Plan (Mistral-Only Production Architecture — Planning Only)
 
-> **Status:** Planning document produced at the end of Phase 4 inside the isolated development worktree (`refactor/modular-osint-architecture`). **Zero live tests, zero Git merges into `main`, and zero scheduled-task modifications have been executed.** Proceed only after explicit user review and approval.
+> **Status:** Phase 5D Mistral-only production preparation plan inside the isolated development worktree (`refactor/modular-osint-architecture`). **Zero Git merges into `main`, zero scheduled-task modifications, and zero paid API calls during Phase 5D.** Gemini API usage is discontinued for operational news automation due to unresolved Google API billing issues; the standalone Gemini adapter, historical Phase 5C `PARTIAL PASS` artifacts, documentation, and offline tests remain preserved without automatic fallback.
+
+---
+
+## 0. Final Mistral-Only Production Profile & Weekly Workflow
+
+- **Sole Active Proposed LLM Provider:** `MistralProvider` (`mistral-small-latest`, zero automatic retries, zero fallback to Gemini).
+- **Proposed Dependency Profile:** `automation/requirements-core.txt` (`python-dotenv`, `requests`, `beautifulsoup4`, `tzdata` — does NOT require `google-genai` or `GEMINI_API_KEY`).
+- **Proposed Weekly Operational Workflow (7 Stages):**
+  1. Collect weekly GDELT candidates (`collect_osint_sources.py` logic / `collect_gdelt_categories` + bounded page metadata inspection).
+  2. Atomically save raw candidate checkpoint (`gdelt_candidates_YYYY-MM-DD.json` preserving `coverage_gaps` & `candidate_id`s).
+  3. Run structured preliminary analysis via Mistral (`mistral-small-latest`, batch size `6`, `--max-tokens 4500`, `--max-total-cost 0.10`, `--stop-on-critical-provenance`).
+  4. Enforce shared validation engine (quarantine unsupported geographic/publisher-country claims, reject unverified GDELT seen dates as `event_date`, align downgraded relevance explanations, ban Stage-1 `Verified`).
+  5. Export atomic Structured JSON, Audit JSON, and Markdown deliverables into `02_Raw_Data/Mistral_Inbox/` with raw per-batch archives.
+  6. Perform independent Antigravity primary source verification and reconciliation (`Verification_Status` + traceable `reconciliation_evidence`).
+  7. Generate and validate final 15-column UTF-8 BOM CSV (`weekly_sources_YYYY-MM-DD.csv`) via `validate_osint_csv.py`, verifying cross-format consistency before archiving weekly deliverables.
+
+### Windows Scheduled Task Migration Plan (Planning Only — Not Executed)
+- **Current Task:** `OSINT Gemini Weekly Research` (Saturday `09:00` local time, runs `run_gemini_research.py`, State `Ready`).
+- **Proposed Replacement Task:** `OSINT Mistral Weekly Research` (same Saturday `09:00` weekly trigger, `-ExecutionTimeLimit 04:00:00`).
+- **Proposed Command:**
+  `<PROJECT_ROOT>\automation\.venv\Scripts\python.exe -B <PROJECT_ROOT>\automation\run_mistral_research.py --structured --batch-size 6 --max-tokens 4500 --max-total-cost 0.10 --stop-on-critical-provenance`
+- **Simultaneous Execution Prevention:** During approved Phase 6 cutover, export `OSINT Gemini Weekly Research` XML backup, disable/unregister the old Gemini task **before** registering `OSINT Mistral Weekly Research` (`MultipleInstances = IgnoreNew`) so both tasks can never execute concurrently.
 
 ---
 
@@ -85,17 +107,16 @@ Run stages sequentially with explicit stop-gates and **pre-approved micro-budget
 
 ---
 
-## 6. Scheduled Task Decision Matrix (`OSINT Gemini Weekly Research`)
+## 6. Scheduled Task Decision Matrix (Mistral-Only Production Migration)
 
-> **Decision Governance:** Do **NOT** change the Windows Scheduled Task automatically. Choose Option A or Option B explicitly before or after deployment.
+> **Decision Governance:** Do **NOT** change the Windows Scheduled Task automatically during Phase 5D. Execute cutover ONLY upon explicit Phase 6 deployment approval, replacing `OSINT Gemini Weekly Research` with `OSINT Mistral Weekly Research` so the two tasks never run simultaneously.
 
-| Dimension | Option A: Retain Legacy Markdown Mode (`run_gemini_research.py`) | Option B: Migrate Scheduled Task to Structured Mode (`run_gemini_research.py --structured ...`) |
+| Dimension | Legacy Gemini Task (Discontinued for Production) | Approved Proposed Mistral-Only Task (`OSINT Mistral Weekly Research`) |
 |---|---|---|
-| **Behavioral Stability** | **High:** Zero change to existing weekly `.md` discovery output format or argument-free Task Scheduler command. | **Moderate:** Produces JSON + audit JSON + safeguarded Markdown alongside checkpoint; legacy single Markdown prompt replaced when `--structured` is set. |
-| **Research Safeguards** | Basic prompt instructions + GDELT checkpointing; no automated provenance locking, no 4-tier guardrail enforcement, no JSON accounting invariant. | **Strong:** Full `candidate_id` locking, `Verified` Stage-1 prohibition, 4-tier relevance guardrails, narrative contradiction flags, zero-discard accounting. |
-| **Cost & Pricing Risk** | Single unstructured request; relies on Gemini account tier/quota without token-cost ceiling in `pricing.json`. | Strict `pricing.json` ceiling enforcement; requires either adding verified Gemini rates to `pricing.json` or explicitly passing `--allow-unknown-pricing` (which triggers warning & still uses API quota/billing). |
-| **Failure Recovery** | Raw GDELT checkpoint is still saved first (`exit 4` on Gemini error preserves collection). With 1 request, whole weekly report is all-or-nothing. | Batched execution saves per-batch `batch_XX_raw.json` files and explicitly logs `completed_batches` vs `unprocessed_batches`; halted batches leave zero discarded candidates, though partial runs exit non-zero (`4`, `5`, or `6`). |
-| **Recommendation Context** | Safest immediate post-deployment default to preserve continuity of existing weekly workflow. | Ideal once user verifies Gemini model pricing/quota and completes Stage C structured smoke test. |
+| **Command & Profile** | `run_gemini_research.py` (unstructured legacy Markdown, requires `GEMINI_API_KEY` & `google-genai`) | `run_mistral_research.py --structured --batch-size 6 --max-tokens 4500 --max-total-cost 0.10 --stop-on-critical-provenance` (`requirements-core.txt`, `MISTRAL_API_KEY` only) |
+| **Research Safeguards** | Basic prompt instructions only; discontinued due to unresolved Google API billing issues. | Full `candidate_id` locking, hard geo/publisher quarantine, GDELT date guard, Stage-1 `Verified` ban, zero-discard accounting. |
+| **Cost & Retry Control** | No token budget cap in legacy mode; unresolved billing tier. | Verified `mistral-small-latest` pricing (`$0.15/$0.60`), strict `$0.10/week` cap, `0` automatic retries, `0` fallback to Gemini. |
+| **Simultaneous Run Prevention** | N/A | Export XML backup and disable/unregister `OSINT Gemini Weekly Research` **before** registering `OSINT Mistral Weekly Research` (`MultipleInstances = IgnoreNew`). |
 
 ---
 
