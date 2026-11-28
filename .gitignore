@@ -3,6 +3,7 @@
 
 # Approved non-sensitive automation code, config templates, and modular package paths
 !.gitignore
+!README.md
 !.github/
 !.github/workflows/
 !.github/workflows/offline-ci.yml
