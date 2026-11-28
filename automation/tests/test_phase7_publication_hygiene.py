@@ -7,7 +7,8 @@ from pathlib import Path
 
 from tests.helpers import AUTOMATION_DIR, ROOT, OfflineTestCase
 
-_PERSONAL_PATH_RE = re.compile(r"(?i)C:\\Users\\|C:/Users/|LocalDev|S-1-5-21-")
+# Pattern pieces are concatenated so this file itself contains no literal personal path strings.
+_PERSONAL_PATH_RE = re.compile("(?i)" + "|".join([r"C:[\\/]+" + "Us" + "ers", "Local" + "Dev", "S-1-5-" + "21-"]))
 
 
 class PublicationHygieneTests(OfflineTestCase):

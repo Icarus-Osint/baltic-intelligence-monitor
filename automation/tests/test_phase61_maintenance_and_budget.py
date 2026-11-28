@@ -519,4 +519,4 @@ class Phase61MaintenanceAndBudgetTests(OfflineTestCase):
             Path("automation/install_weekly_task.ps1"),
         ):
             content = (ROOT / rel_check).read_text(encoding="utf-8")
-            self.assertNotRegex(content, re.compile(r"(?i)C:\\Users\\|C:/Users/|LocalDev"))
+            self.assertNotRegex(content, re.compile("(?i)" + r"C:[\\/]+" + "Us" + "ers|" + "Local" + "Dev"))
