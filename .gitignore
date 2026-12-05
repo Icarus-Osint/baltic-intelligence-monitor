@@ -5,6 +5,9 @@
 !.gitignore
 !.gitleaksignore
 !README.md
+!LICENSE
+!SECURITY.md
+!CONTRIBUTING.md
 !.github/
 !.github/workflows/
 !.github/workflows/offline-ci.yml
