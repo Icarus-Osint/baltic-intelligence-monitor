@@ -1,0 +1,16 @@
+# Exact fingerprint allowlist for confirmed synthetic unit-test fixtures only.
+# Evidence verified against historical commits and working tree without rule/directory exclusions:
+# - test_security_redaction.py:50 defines dummy_secret (synthetically formatted test string) to verify traceback redaction.
+# - test_providers_and_independence.py:255/264 defines m_secret (synthetically formatted test string) to verify HTTP 503 redaction.
+
+# Publication repository git-history fingerprints
+3e4e37d3e9b4b7c1fe8c88386fe0c36ed3ff701e:automation/tests/test_security_redaction.py:generic-api-key:50
+41dff37a2061f6b6a3c536a71b432f4685b8a348:automation/tests/test_providers_and_independence.py:generic-api-key:255
+
+# Operational repository git-history fingerprints (same two synthetic test lines)
+e1aa6a8875e012330cc0d5b877232bc9833ea86f:automation/tests/test_security_redaction.py:generic-api-key:50
+a283cae7c05f63e8c90c0d80a01ff578532795be:automation/tests/test_providers_and_independence.py:generic-api-key:255
+
+# Working-tree (`gitleaks dir .`) fingerprints for the same two synthetic test lines
+automation/tests/test_security_redaction.py:generic-api-key:50
+automation/tests/test_providers_and_independence.py:generic-api-key:264

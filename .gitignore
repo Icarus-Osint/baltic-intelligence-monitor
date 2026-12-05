@@ -3,10 +3,12 @@
 
 # Approved non-sensitive automation code, config templates, and modular package paths
 !.gitignore
+!.gitleaksignore
 !README.md
 !.github/
 !.github/workflows/
 !.github/workflows/offline-ci.yml
+!.github/workflows/security.yml
 !automation/
 !automation/.gitignore
 !automation/.env.example
