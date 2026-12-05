@@ -191,3 +191,12 @@ This project's original software and documentation are released under the **MIT 
 
 * **Ethical principles & Responsible Use:** Operate only against publicly accessible sources, honor rate limits and `Retry-After` instructions, collect article metadata/excerpts rather than personal data on private individuals, and treat retrieved third-party text as untrusted data (mitigating prompt injection).
 * **AI-Assisted Development Disclosure:** Components of this toolkit, refactoring phases, test harnesses, and documentation were developed iteratively with AI coding-assistant support under human specification, security review, and deterministic offline verification.
+
+---
+
+## 12. Author, Maintainer & Citation
+
+* **Author & Maintainer:** **Erdem Dönmezkuş (ICARUS)** — project initiator and maintainer responsible for the research problem formulation, methodological guardrails, verification criteria, and ongoing maintenance.
+* **GitHub:** [https://github.com/Icarus-Osint](https://github.com/Icarus-Osint)
+* **LinkedIn:** [https://www.linkedin.com/in/erdem-donmezkus3423a/](https://www.linkedin.com/in/erdem-donmezkus3423a/)
+* **Citation:** Formal citation metadata is provided in [`CITATION.cff`](CITATION.cff) (CFF `1.2.0`), accessible via GitHub's **"Cite this repository"** panel. If referencing this project in academic or analytical work, please cite it using the repository metadata (`v1.0.0`) and retain the distinction between automated Stage 1 triage outputs and manual human verification.

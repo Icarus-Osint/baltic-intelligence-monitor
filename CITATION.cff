@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+title: "Baltic Intelligence Monitor"
+message: "If you use this software in your research or OSINT workflow, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: "Erdem"
+    family-names: "Dönmezkuş"
+    alias: "Icarus-Osint"
+repository-code: "https://github.com/Icarus-Osint/baltic-intelligence-monitor"
+url: "https://github.com/Icarus-Osint/baltic-intelligence-monitor"
+abstract: >-
+  An offline-testable Python research toolkit for preliminary Stage 1 discovery
+  and structured triage of public-source news covering the Baltic states and
+  wider Eurasian security context via GDELT DOC 2.0, multilingual geographic
+  grounding, connection-level SSRF defenses, and safeguarded Mistral batch runs.
+keywords:
+  - osint
+  - geopolitics
+  - baltic-states
+  - gdelt
+  - mistral-ai
+  - python
+  - ssrf-protection
+  - research-automation
+  - offline-first
+license: MIT
+version: "1.0.0"
+date-released: "2026-12-05"

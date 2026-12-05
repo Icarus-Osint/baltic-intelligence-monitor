@@ -8,6 +8,7 @@
 !LICENSE
 !SECURITY.md
 !CONTRIBUTING.md
+!CITATION.cff
 !.github/
 !.github/workflows/
 !.github/workflows/offline-ci.yml
